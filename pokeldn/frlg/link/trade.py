@@ -2,7 +2,8 @@
 blocks and reacts to SET_MONS -> START -> CONFIRM_FINISH; it never emits Leader broadcasts
 [trade.c:1637-1666]. By REQ size: 200 LinkPlayerBlock then party, 100 card, 220 mail, 40 ribbons."""
 
-from pokeldn.frlg.link import linkplayer
+from pokeldn import console_trainer
+from pokeldn.frlg.link import linkplayer, trade_runtime
 from pokeldn.frlg.save import mon as monmod
 from pokeldn.gba import barrier as barriermod, block, rfu
 
@@ -109,10 +110,6 @@ POST_SEAT_REARM_GAP = 90
 # budget; do not re-tune this against a single run.
 JOINER_STREAM_GAP = 0
 
-# The host pauses up to 1.8 s between save barriers; the chain ends on host re-exchange (Phase M),
-# this only releases a vanished host.
-SAVE_CHAIN_TIMEOUT = 600
-
 # Last-resort ribbons fallback. Must exceed the host's 0.3-1.8 s save-write pauses between block
 # pulls, else the cancel-to-leave fires before its mail/ribbons and both sides deadlock.
 BUFFERTRADE_SETTLE = 600
@@ -145,16 +142,33 @@ def linkcmd_block(cmd, cursor=0):
         + b"\x00" * 16
 
 
+MAX_TRADES = 12    # six party slots, each offered and then returned (pokeldn.trade_back)
+
+
+def distinct_but_returned(slots):
+    """TradeMons swaps the received mon into the offered slot [trade_scene.c:1054-1083], so a slot
+    offered again gives away a just-received mon. Only the very next trade may: trade back
+    (pokeldn.trade_back) returns it. Otherwise the slots are distinct."""
+    firsts, i = [], 0
+    while i < len(slots):
+        firsts.append(slots[i])
+        i += 2 if i + 1 < len(slots) and slots[i + 1] == slots[i] else 1
+    return len(set(firsts)) == len(firsts)
+
+
+def trade_back_slots(slots):
+    """Each offered slot, then the same slot again for the trade that returns what it received."""
+    return [s for s in slots for _ in (0, 1)]
+
+
 def resolve_offered_slots(offered_slots, trade_slot, trades, party_size=None):
-    """Slots must be distinct: TradeMons swaps the received mon into the offered slot
-    [trade_scene.c:1054-1083], so re-offering one would give away a just-received mon."""
     if offered_slots is not None:
         slots = list(offered_slots)
         if len(slots) != trades:
             raise ValueError(f"offered_slots must have {trades} entries, got {len(slots)}")
         if any(s < 0 for s in slots):
             raise ValueError(f"offered_slots must be non-negative, got {slots}")
-        if len(set(slots)) != len(slots):
+        if not distinct_but_returned(slots):
             raise ValueError(f"offered_slots must be distinct (no slot re-offered), got {slots}")
         return slots
     seeded = [trade_slot + i for i in range(trades)]
@@ -230,11 +244,13 @@ class EntryPhase:
 class TradeEngine:
     def __init__(self, party, trade_slot=1, link_player=None,
                  anim_delay=None, mpid=1, decline=False, refuse_partner_deoxys_mew=False,
-                 trades=1, offered_slots=None, trust_pia=False, log=lambda *a: None):
+                 trades=1, offered_slots=None, trust_pia=False, log=lambda *a: None, owned=()):
         """mpid must be 1 (the Follower, right seat). Each round replays exchange -> select ->
         confirm -> anim -> commit; after the last, cancel-to-leave."""
         assert mpid == 1, f"sim must be the RIGHT-seat Follower (mpId==1), got mpId={mpid}"
         self.party = list(party)
+        self.owned = set(owned)     # made the host's save's own once its LinkPlayer names it
+        self.on_party = None    # called with the host's 600-byte party once it has all arrived
         self.trade_slot = trade_slot
         self.mpid = mpid
         # Chair1 [data/scripts/cable_club.inc:644-649]; no emitted byte may depend on it.
@@ -248,8 +264,8 @@ class TradeEngine:
         self.log = log
         self.info = getattr(log, "info", log)
 
-        if not 1 <= trades <= 6:
-            raise ValueError(f"trades must be 1..6, got {trades}")
+        if not 1 <= trades <= MAX_TRADES:
+            raise ValueError(f"trades must be 1..{MAX_TRADES}, got {trades}")
         self.trades = trades
         self.offered_slots = resolve_offered_slots(offered_slots, trade_slot, trades,
                                                    party_size=len(self.party))
@@ -305,6 +321,7 @@ class TradeEngine:
         self._cancel_wait = None  # [S6]
         self._cancel_after_send = False
         self.commits = 0
+        self.anim_starts = 0
         self._finish_sent_at_last_commit = False
         self.done = False
         self.cancelled = False
@@ -335,9 +352,6 @@ class TradeEngine:
         self._self_seated = False
         self._post_seat_wait = 0
         self._save_barriers = False  # (c) [trade_scene.c:2566]
-        self._save_settle = 0
-        self._save_started = False
-        self._save_round_wait = 0
         self._cancel_barrier_active = False  # (d)
         self._return_field_barrier_active = False  # (e)
         # After the cancel-exit standby the game returns to the overworld, re-arms held keys, and
@@ -513,8 +527,6 @@ class TradeEngine:
             self.barrier.on_in_slot(host_slot)
         if unwrapped is not None:
             self.barrier.observe_frame(saw_barrier)
-            if self._save_barriers:
-                self._save_settle = 0 if saw_barrier else self._save_settle + 1
 
     def _end_save_chain_on_reexchange(self, completed, reqs):
         # Only a host block (mpId 0) or a REQ ends it; mpId-1 entries reflect our own block.
@@ -557,6 +569,12 @@ class TradeEngine:
         self.log(f"REQ type={reqtype} size={size} -> send {len(buf)}B")
         self._begin_send(buf)
 
+    def _own_party(self, lp):
+        """The party with its marked entries made the host's save's own (trade_runtime.console_party)."""
+        self.party, self.owned = trade_runtime.console_party(self.party, lp, self.owned, self.info), set()
+        self._party600 = monmod.build_player_party(self.party)
+        self._party_blocks = monmod.party_blocks(self._party600)
+
     def _block_for_size(self, reqtype, size):
         if reqtype == BLOCK_REQ_SIZE_100:
             self.entry.on_card_req()
@@ -573,6 +591,8 @@ class TradeEngine:
             if self.round == 0 and not self._lp_sent:
                 self._lp_sent = True
                 return linkplayer.build_block(self.lp).ljust(200, b"\x00")
+            if self.owned:      # the party goes now: as given when the host's LinkPlayer came too late
+                self._own_party(self.host_link_player)
             i = self._party_sent
             self._party_sent += 1
             return self._party_blocks[i] if i < len(self._party_blocks) else b"\x00" * 200
@@ -603,6 +623,9 @@ class TradeEngine:
             if ok:
                 if self.host_link_player is None:
                     self.host_link_player = lp
+                    console_trainer.from_link_player("frlg", lp)
+                    if self.owned:
+                        self._own_party(lp)
                     self.log(f"host LinkPlayer: {lp.name} v0x{lp.version:04x}")
                     self.info("Exchanged player info with the host.")
             elif self._host_party_blocks < 3:
@@ -610,6 +633,8 @@ class TradeEngine:
                 self._host_party[i * 200:(i + 1) * 200] = data[:200]
                 self._host_party_blocks += 1
                 self.log(f"host party block #{i + 1}/3")
+                if self._host_party_blocks == 3 and self.on_party is not None:
+                    self.on_party(bytes(self._host_party))
                 if self._host_party_blocks == 3 and self.state == S1_LINK:
                     self.state = S4_PARTY
         elif count in (COUNT_MAIL, COUNT_RIBBON):
@@ -622,7 +647,13 @@ class TradeEngine:
 
     def _on_linkcmd(self, cmd, cursor):
         self.log(f"<- LINKCMD {LINKCMD_NAMES.get(cmd, hex(cmd))} cursor={cursor}")
-        if cmd == SET_MONS_TO_TRADE:
+        if cmd == REQUEST_CANCEL and self.leaving and self.requested_cancel and not self.done:
+            # BufferTradeParties clears received flags before the menu reads commands [trade.c:1549].
+            # Reanswer the leader's local Cancel if an earlier request was consumed there.
+            # docs/frlg_link.md, Cancel after a trade.
+            self._pending_push = linkcmd_block(REQUEST_CANCEL)
+            self.info("The host selected Cancel; repeating our cancel request.")
+        elif cmd == SET_MONS_TO_TRADE:
             # partnerCursorPosition = recv[0][1] + PARTY_SIZE [trade.c:1653-1657].
             self.host_cursor = cursor
             if self.state in (S5_SELECT, S4_PARTY):
@@ -633,6 +664,8 @@ class TradeEngine:
             if self.cancelled:
                 return
             # anim_delay frames before READY_FINISH [trade.c:1659-1661; trade_scene.c:2527-2536].
+            if self.state != S7_ANIM:
+                self.anim_starts += 1
             self.state = S7_ANIM
             self._anim_wait = self.anim_delay
         elif cmd == CONFIRM_FINISH_TRADE:
@@ -649,6 +682,7 @@ class TradeEngine:
             # Both sides picked CANCEL [trade.c:1715-1722]: the session ends.
             self.state = S_CANCEL
             self.cancelled = True
+            self._pending_push = None
             if self.requested_cancel:
                 self.left_gracefully = True
                 self.log("<- BOTH_CANCEL_TRADE: graceful cancel acknowledged")
@@ -664,8 +698,17 @@ class TradeEngine:
             # One side selected, the other cancelled [trade.c:1695-1712, 1737-1746]: both return to
             # the trade menu [2094-2113] and the leader waits for both to select again. Ending the
             # session here left the leader waiting forever.
-            self.log(f"<- {LINKCMD_NAMES.get(cmd, hex(cmd))}: back to the trade menu; selecting again")
-            self.info("Trade cancelled by one side; back at the menu.")
+            # PLAYER_CANCEL while we are READY is the leader's player choosing Cancel [trade.c:1704-
+            # 1712]; we cancel at the menu so their next Cancel ends the session.
+            if cmd == PLAYER_CANCEL_TRADE and self.state == S5_SELECT:
+                self.leaving = True
+                self.log("<- PLAYER_CANCEL_TRADE at selection: the console's player cancelled; "
+                         "cancelling with them")
+                self.info("The console's player cancelled; Cancel again on the console to leave.")
+            else:
+                self.log(f"<- {LINKCMD_NAMES.get(cmd, hex(cmd))}: back to the trade menu; "
+                         "selecting again")
+                self.info("Trade cancelled by one side; back at the menu.")
             self.state = S4_PARTY
             self._selected = False
             self._reselect_wait = RESELECT_DELAY
@@ -739,18 +782,22 @@ class TradeEngine:
             self._cancel_wait = INVALID_CANCEL_DELAY
             self.cancelled = True
 
+    def incoming_mon(self):
+        """The host's chosen Pokemon, the one `_commit` takes, or None before it chose."""
+        if self.host_cursor is None:
+            return None
+        off = self.host_cursor % PARTY_SIZE * monmod.PARTY_MON_SIZE
+        return monmod.Mon(bytes(self._host_party[off:off + monmod.PARTY_MON_SIZE]))
+
     def _commit(self):
         """TradeMons [trade_scene.c:1054-1083]: host party[host_cursor % PARTY_SIZE] into our
         offered slot. More trades re-arm (BufferTradeParties re-runs [trade.c:935]), else leave."""
         # Capture READY_FINISH-before-commit before _reset_round_state clears it.
         self._finish_sent_at_last_commit = self._finish_sent
         self.commits += 1
-        received = None
         offered_slot = self.offered_slots[self.round]
-        if self.host_cursor is not None:
-            idx = self.host_cursor % PARTY_SIZE
-            off = idx * monmod.PARTY_MON_SIZE
-            received = monmod.Mon(bytes(self._host_party[off:off + 100]))
+        received = self.incoming_mon()
+        if received is not None:
             self.received_mon = received
             self.received_mons.append(received)
             self.info("Trade confirmed.")
@@ -762,9 +809,6 @@ class TradeEngine:
 
         # Post-trade save chain [trade_scene.c:2566-2725]; ends when the host re-exchanges.
         self._save_barriers = True
-        self._save_settle = 0
-        self._save_started = False
-        self._save_round_wait = 0
 
         if self.round < self.trades:
             self._arm_next_round()
@@ -821,19 +865,6 @@ class TradeEngine:
             setattr(self, emits_attr, 0)
             setattr(self, regap_attr, 0)
         return [0] * 7
-
-    def _run_save_chain(self):
-        """Save chain [trade_scene.c:2566-2725]: the host's save writes pause it 0.3-1.8 s between
-        rounds, so it ends only on host re-exchange, never on a quiet window. True while it runs."""
-        if not self.barrier.active:
-            if self._save_settle > SAVE_CHAIN_TIMEOUT:
-                self._save_barriers = False
-                self.log(f"save-chain: host vanished for >{SAVE_CHAIN_TIMEOUT}f -> chain done (safety net)")
-                return False
-            # No inter-round pacing: the host is paced by its save writes.
-            self._save_started = True
-            self.barrier.initiate(barriermod.STANDBY)
-        return True
 
     def _advance_timers(self):
         """Ticks every VBlank, from tick() or, when the send window is gated, from
@@ -960,12 +991,13 @@ class TradeEngine:
         return None
 
     def _tick_save_chain(self):
-        # Barrier (c), save chain.
-        if self._save_barriers:
-            if self._run_save_chain():
-                # want_emit() is None between rounds
-                return self.barrier.want_emit() or [0] * 7
-        return None
+        if not self._save_barriers:
+            return None
+        # FireRed keeps exchanging link frames during a long evolution and save. Only the
+        # host's return to party exchange ends this chain. Transport teardown handles a lost link.
+        if not self.barrier.active:
+            self.barrier.initiate(barriermod.STANDBY)
+        return self.barrier.want_emit() or [0] * 7
 
     def _tick_menu_and_push(self):
         self._advance_timers()

@@ -17,8 +17,10 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from pokeldn import pokemon as pokemon_service
+from pokeldn import launcher
+from pokeldn.host_support import resolve_keys
 from pokeldn.frlg.link import beacon
-from pokeldn.frlg import config as configmod  # noqa
+from pokeldn.frlg import config as configmod, host_cli  # noqa
 from pokeldn.frlg.link import sim as simmod, trade  # noqa
 from pokeldn.ldn import crypto as cryptomod  # noqa
 from pokeldn.frlg.link import linkstate as lsmod  # noqa: E402
@@ -26,7 +28,9 @@ from pokeldn.ldn import transport as tmod  # noqa: E402
 from pokeldn.gba import barrier as lsmod_barrier  # noqa: E402
 from pokeldn.ldn import pia_connect  # noqa: E402
 from pokeldn.frlg.link import trade_runtime as runtime  # noqa: E402
-from pokeldn.ldn import show_done  # noqa: E402
+from pokeldn.ldn import hold_after_trade_over, show_done  # noqa: E402
+from pokeldn.app import screen  # noqa: E402
+from pokeldn import for_receiver, trade_back  # noqa: E402
 
 
 def make_engine(run_config, lg, *, default_anim_delay=None):
@@ -42,7 +46,9 @@ def make_engine(run_config, lg, *, default_anim_delay=None):
         anim_delay=anim_delay, decline=options.decline, trades=plan.trades,
         offered_slots=plan.offered_slots,
         refuse_partner_deoxys_mew=options.refuse_illegit,
-        trust_pia=plan.trust_pia, log=elog)
+        trust_pia=plan.trust_pia, log=elog, owned=plan.owned)
+    if plan.shown_path:
+        eng.on_party = runtime.shown_party(plan.shown_path)
     lg(f"  seat=RIGHT (Follower / mpId={eng.mpid}); trades={eng.trades}, "
        f"offered_slots={eng.offered_slots}")
     return eng
@@ -75,6 +81,7 @@ def _live_connect(run_config, lg):
         local_comm_id=ldn.local_comm_id, phyname=ldn.phy, log=lg, beacon_debug=beacon.diagnose).start()
     pc = cryptomod.PiaCrypto(t.ssid)
     engine = make_engine(run_config, lg)
+    runtime.show_offer(engine)
     # The sim must not emit trade traffic or sit until the host confirms the Pia connection
     # (Net 0x11->0x12, Session join) [pokeldn/ldn/pia_connect.py].
     if not t.our_mac or not t.host_mac:
@@ -122,6 +129,7 @@ class _LiveJoiner:
         self.announced_entry = self.announced_menu = False
         self.announced_established = False
         self.saved_commits = 0  # saved at commit, not only at run end
+        self.shown_anims = 0
         self.connect_ticks = 0
         self.ni_wait_ticks = 0
         self.entry_ticks = 0
@@ -166,15 +174,26 @@ class _LiveJoiner:
     def save_at_commit(self):
         # The post-trade tail can stall or be interrupted; the mon is already valid.
         engine, lg = self.engine, self.lg
+        if engine.anim_starts > self.shown_anims:
+            self.shown_anims = engine.anim_starts
+            runtime.show_trade_started(engine)
         if engine.commits > self.saved_commits:
             self.saved_commits = engine.commits
             show_done()
+            runtime.show_received(engine)
             try:
                 n = save_received(engine, self.run_config, lg)
                 lg(f"[live] trade committed -> saved {n} received mon(s) to disk now "
                       f"(robust to an abrupt exit)")
             except Exception as e:                       # never let a save error kill the link tail
                 lg(f"[live] WARNING: could not save received mon at commit: {e}")
+
+    def queue_done(self):
+        """The last queued trade is saved and our CANCEL is out; the room ends only when the console's
+        player cancels too [trade.c:1716]."""
+        engine = self.engine
+        return (engine.commits >= engine.trades and engine.requested_cancel
+                and engine.state != trade.S_CANCEL)
 
     def check_abort(self):
         """True when the host refused or dropped us and the loop must stop."""
@@ -238,11 +257,14 @@ class _LiveJoiner:
 
     def log_leave_progress(self):
         s, engine, lg = self.s, self.engine, self.lg
-        if engine.commits and getattr(engine, "leaving", False) and not engine.cancelled:
+        if engine.commits and (engine._save_barriers or engine.leaving) and not engine.cancelled:
             self.leave_ticks += 1
             if self.leave_ticks % 120 == 0:
+                barrier = engine.barrier
                 lg.info(f"leave state: {self.leave_ticks}f since the trade committed, "
-                        f"menu_live={engine._trade_menu_live()}, "
+                        f"save_chain={engine._save_barriers}, barrier_mode={barrier.mode}, "
+                        f"local_count={barrier.local_count}, host_count={barrier.host_count}, "
+                        f"barrier_rounds={barrier.rounds}, menu_live={engine._trade_menu_live()}, "
                         f"state={engine.state}, selected={engine._selected}, "
                         f"host_party_blocks={engine._host_party_blocks}/3, "
                         f"party_sent={engine._party_sent}, "
@@ -319,7 +341,7 @@ class _LiveJoiner:
         return False
 
 
-def run_live(run_config, lg):
+def run_live(run_config, lg, hold_after_trade=None):
     t, engine, s, conn, lstate = _live_connect(run_config, lg)
     period = 1.0 / 59.727
     st = _LiveJoiner(run_config, lg, t, engine, s, conn, lstate)
@@ -330,6 +352,10 @@ def run_live(run_config, lg):
             st.handle_interrupt()
             st.save_at_commit()
             if st.check_abort():
+                break
+            if hold_after_trade_over(hold_after_trade, st.queue_done()):
+                lg(f"[live] {hold_after_trade:.0f}s after the last trade with no CANCEL from the "
+                   "console - disconnecting.")
                 break
             if st.connect_gate():
                 _paced_sleep(s, period)
@@ -343,6 +369,7 @@ def run_live(run_config, lg):
             _paced_sleep(s, period)
     finally:
         signal.signal(signal.SIGINT, old_sigint)
+        screen.drain()
         s.close()
         t.stop()
         lg.info("Link closed.")
@@ -380,6 +407,7 @@ def build_parser():
     ap.add_argument("-o", "--out", default="received.pk3",
                     help="save the received mon here (trades=1); for trades>1 this is a base/prefix "
                          "and each received mon is saved as <stem>_trade<k>_<species>.pk3")
+    launcher.add_save_shown_argument(ap)
     ap.add_argument("--out-size", type=int, choices=(80, 100), default=100,
                     help="received file size (100=party, 80=box)")
     ap.add_argument("--out-format", choices=("pk3", "ek3"), default="pk3",
@@ -393,6 +421,9 @@ def build_parser():
     ap.add_argument("--trades", type=int, default=1, choices=range(1, 7), metavar="N",
                     help="number of sequential trades to perform, 1..6 (default 1; 6 = swap both "
                          "entire parties). After the Nth trade the sim cancels-to-leave.")
+    trade_back.add_arguments(ap)
+    for_receiver.add_owns_argument(ap)
+    launcher.add_hold_after_trade_argument(ap)
     ap.add_argument("--self-id", type=int, default=1, choices=(1,),
                     help="wire mpId / gLocalLinkPlayerId (joiner = 1 = right seat; the only valid "
                          "value - mpId 0 is the host/parent) [trade.c:1816; link_rfu_2.c:1633-1638]")
@@ -429,32 +460,22 @@ def build_parser():
     mode.add_argument("--replay", metavar="capture", help="offline: replay a capture's host stream")
     ap.add_argument("--password", default="", help="LDN passphrase as hex (live); default = "
                     "the built-in 64-byte emulator passphrase (shared by frlg/rse)")
-    ap.add_argument("--phy", default="phy0", help="wifi phy for the LDN join (live)")
-    ap.add_argument("--keys", default=None,
-                    help="Switch prod.keys (live); default: keys_path from config/host*.toml")
+    launcher.add_radio_arguments(
+        ap, phy="phy0", capture="(live) record every Pia datagram both directions to a .jsonl "
+                                "(incl. the SSID), so a live attempt can be decrypted offline")
     ap.add_argument("--comm-id", help="LDN local_communication_id (hex) to join (live); "
                     "if omitted, joins the only available network (scan logs candidates)")
-    ap.add_argument("--capture", metavar="FILE", help="(live) record every Pia datagram both "
-                    "directions to a .jsonl (incl. the SSID), so a live attempt can be "
-                    "decrypted/analysed offline")
     return ap
-
-
-def _hex_bytes(ap, option, value, *, size=None):
-    if not value:
-        return None
-    try:
-        result = bytes.fromhex(value)
-    except ValueError:
-        ap.error(f"{option} must contain hexadecimal bytes")
-    if size is not None and len(result) != size:
-        ap.error(f"{option} must contain exactly {size} bytes")
-    return result
 
 
 def _build_run_config(ap, args):
     try:
         offered_slots = runtime.parse_slots(args.slots, args.trades, len(args.party))
+        trades = args.trades
+        if args.trade_back:
+            offered_slots = trade.trade_back_slots(trade.resolve_offered_slots(
+                offered_slots, args.slot, trades, party_size=len(args.party)))
+            trades *= 2
         profile = configmod.profile_from_overrides(
             ot=args.ot, version=args.version, language=args.language,
             trainer_id=args.id)
@@ -463,19 +484,20 @@ def _build_run_config(ap, args):
             output_size=args.out_size, output_format=args.out_format,
             trade_slot=args.slot,
             offered_slots=None if offered_slots is None else tuple(offered_slots),
-            trades=args.trades, anim_delay=args.anim_delay,
-            trust_pia=args.trust_pia)
+            trades=trades, anim_delay=args.anim_delay,
+            trust_pia=args.trust_pia, shown_path=args.save_shown,
+            owned=tuple(sorted(for_receiver.owns(args))))
         ldn = configmod.LdnConfig(
-            password=_hex_bytes(ap, "--password", args.password),
+            password=host_cli.parse_hex_bytes(ap, "--password", args.password),
             phy=args.phy,
-            keys_path=args.keys or configmod.load_project_host_file_config().keys_path,
+            keys_path=resolve_keys(args.keys),
             local_comm_id=int(args.comm_id, 16) if args.comm_id else None,
             capture_path=args.capture)
         role = configmod.JoinerOptions(
             live=args.live, replay_path=args.replay,
             self_id=args.self_id, decline=args.decline,
             refuse_illegit=args.refuse_illegit, compress=args.compress, pace_ms=args.pace_ms,
-            connect_id=_hex_bytes(ap, "--connect-id", args.connect_id, size=2))
+            connect_id=host_cli.parse_hex_bytes(ap, "--connect-id", args.connect_id, size=2))
         return configmod.TradeRunConfig(profile, plan, ldn, role)
     except ValueError as exc:
         ap.error(str(exc))
@@ -494,7 +516,8 @@ def main(argv=None):
                  f"    {sys.executable} -m pip install zstandard")
 
     lg = runtime.ConsoleLog(args.verbose)
-    engine = run_live(run_config, lg) if args.live else run_replay(run_config, lg)
+    engine = (run_live(run_config, lg, args.hold_after_trade) if args.live
+              else run_replay(run_config, lg))
 
     saved = save_received(engine, run_config, lg)
     if not saved and args.live:

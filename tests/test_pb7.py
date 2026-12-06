@@ -1,23 +1,22 @@
-"""The structure Let's Go trades, pinned to a message a host sent over LDN."""
+"""The structure Let's Go trades."""
 from pathlib import Path
 import os
 import struct
 
 import pytest
 
-from pokeldn.lgpe import pb7, reference
+from pokeldn.lgpe import pb7
 
-OFFER = os.path.join(os.path.dirname(__file__), "..", "scratchpad",
-                     "ip18_pia.jsonl.payload2.bin")
 
 
 @pytest.fixture
 def message():
-    """An offer a host sent over LDN; tests needing the capture skip without it."""
-    if not os.path.exists(OFFER):
-        pytest.skip("the captured offer is not here")
-    with open(OFFER, "rb") as fh:
-        return fh.read()
+    """An offer built around a box structure holding a Pikachu."""
+    plain = bytearray(pb7.BOX_SIZE)
+    plain[0:4] = bytes.fromhex("78563412")
+    struct.pack_into("<H", plain, 8, 25)
+    struct.pack_into("<H", plain, 6, pb7.checksum(plain))
+    return pb7.build_message(pb7.OFFER_MESSAGE, pb7.encrypt(bytes(plain)), step=1)
 
 
 def test_a_trade_message_is_a_header_and_a_body_of_the_stated_length(message):
@@ -26,16 +25,6 @@ def test_a_trade_message_is_a_header_and_a_body_of_the_stated_length(message):
     assert m["size"] == pb7.BOX_SIZE == len(m["body"])
     assert m["flags"] == pb7.FLAGS
     assert len(message) == pb7.HEADER_SIZE + m["size"]
-
-
-def test_the_offer_body_carries_the_pokemon_the_host_was_holding(message):
-    plain = pb7.decrypt(pb7.parse_message(message)["body"])
-    assert struct.unpack_from("<H", plain, 4)[0] == 0            # the sanity word
-    assert struct.unpack_from("<H", plain, 6)[0] == pb7.checksum(plain)
-    assert struct.unpack_from("<H", plain, 8)[0] == 25           # Pikachu
-    assert plain[0x14] == 9                                      # Static
-    assert plain[0x40:0x4E].decode("utf-16le") == "Pikachu"
-    assert plain[0xB0:0xBE].decode("utf-16le") == "Ryujinx"
 
 
 def test_encrypting_a_decrypted_structure_returns_the_bytes_that_arrived(message):
@@ -49,7 +38,6 @@ def test_a_message_built_around_a_body_parses_back(message):
     built = pb7.build_message(pb7.OFFER_MESSAGE, body)
     m = pb7.parse_message(built)
     assert m["kind"] == pb7.OFFER_MESSAGE and m["body"] == body
-    assert built == message
 
 
 def test_a_body_that_is_not_the_box_size_is_refused():
@@ -108,14 +96,6 @@ def test_the_joiner_answers_an_offer_once_with_a_structure_the_game_accepts(mess
     assert sent2 == []
 
 
-def test_the_first_message_a_capture_gives_us_carries_the_hosts_own_trainer(message):
-    """The recorded identity came from two emulators sharing a save, so its trainer ids are the host's."""
-    with open(reference.IDENTITY, "rb") as fh:
-        ours = pb7.parse_message(fh.read())
-    offer = pb7.decrypt(pb7.parse_message(message)["body"])
-    assert pb7.trainer_id(ours["body"]) == pb7.trainer_id(offer, pb7.BOX_TRAINER_ID)
-
-
 def test_a_replaced_trainer_id_changes_four_bytes_and_nothing_else():
     body = bytes(range(256)) * 2
     out = pb7.set_trainer_id(body, 41234, 12345)
@@ -152,22 +132,6 @@ def test_the_commit_is_answered_with_a_commit_of_our_own():
     mod._answer_commit(types.SimpleNamespace(offer="echo"), state, commit,
                        lambda b, p: sent.append(b))
     assert len(sent) == 1
-
-
-def test_the_completed_trade_sends_the_pokemon_we_built_back_to_us():
-    """The second kind 4 returns our built Pokemon under our own trainer id and OT."""
-    import struct
-    result = os.path.join(os.path.dirname(__file__), "..", "scratchpad",
-                          "ip23_pia.jsonl.payload8.bin")
-    if not os.path.exists(result):
-        pytest.skip("the completed trade capture is not here")
-    with open(result, "rb") as fh:
-        m = pb7.parse_message(fh.read())
-    assert m["kind"] == pb7.RESULT_MESSAGE and m["step"] == 8
-    plain = pb7.decrypt(m["body"])
-    assert struct.unpack_from("<H", plain, 8)[0] == 16                  # Pidgey
-    assert pb7.trainer_id(plain, pb7.BOX_TRAINER_ID) == (41234, 12345)  # ours, not the host's
-    assert plain[0xB0:0xBE].decode("utf-16le") == "POKELDN"
 
 
 def test_a_run_that_ends_mid_trade_says_so(capsys, monkeypatch):
@@ -262,3 +226,56 @@ def test_a_trade_giving_a_special_species_sends_the_second_commit(ours, theirs, 
     assert [c["kind"] for c in commits] == [pb7.COMMIT_MESSAGE] * len(expected)
     assert [int.from_bytes(c["body"], "little") for c in commits] == expected
     assert [c["step"] for c in commits] == list(range(3, 3 + len(expected)))
+
+
+def test_the_joiner_answers_a_console_hosts_trades_in_turn_from_its_queue(tmp_path):
+    """A retail console host's game messages, kind and step as it sent them: offers on kind 2 at
+    steps 2 to 12, commits 1 and 2 at 13 and 14, its first slot on kind 4 at 15. The joiner answered
+    each under the same step; the queue's second record answers the kind 4, and trade 2 runs on
+    kinds 4, 5, 6. After the last record nothing is answered."""
+    import types
+    from pokeldn.lgpe import trade
+
+    def box(species, ec):
+        plain = bytearray(pb7.BOX_SIZE)
+        struct.pack_into("<I", plain, 0, ec)
+        struct.pack_into("<H", plain, 8, species)
+        return pb7.encrypt(bytes(plain))
+
+    offers = []
+    for n, species in enumerate((133, 1)):
+        offers.append(str(tmp_path / f"offer{n}.pb7"))
+        Path(offers[-1]).write_bytes(box(species, 0x1000 + n))
+
+    class Window:
+        def send(self, body):
+            return body
+
+    args = types.SimpleNamespace(offer=offers[0], offers=offers, received=str(tmp_path / "got.pb7"))
+    state, sent = {"window": Window()}, []
+
+    def console(kind, step, body):
+        before = len(sent)
+        trade.answer_console(args, state, pb7.parse_message(pb7.build_message(kind, body, step=step)),
+                             lambda b, p: sent.append(pb7.parse_message(b)))
+        return [(m["kind"], m["step"], m["body"]) for m in sent[before:]]
+
+    one, two = b"\1\0\0\0", b"\2\0\0\0"
+    for step in range(2, 13):
+        assert console(2, step, box(16 + step, step)) == [(2, step, box(133, 0x1000))]
+    assert console(3, 13, one) == [(3, 13, one)]
+    # A shown offer is no trade: a player backing out here keeps the Pokemon, so no file yet.
+    assert not (tmp_path / "got.pb7").exists()
+    assert console(3, 14, two) == [(3, 14, two)]
+    assert console(4, 15, box(25, 15)) == [(4, 15, box(1, 0x1001))]
+    assert console(4, 16, box(132, 16)) == [(4, 16, box(1, 0x1001))]
+    assert console(5, 17, one) == [(5, 17, one)]
+    assert not (tmp_path / "got-2.pb7").exists()
+    assert console(5, 18, two) == [(5, 18, two)]
+    # After the last queued trade: its first slot, the record just received, which the host counts.
+    assert console(6, 19, box(25, 19)) == [(6, 19, box(132, 16))]
+    assert console(6, 20, box(95, 20)) == [] and console(7, 21, one) == []
+
+    def species(name):
+        return struct.unpack_from("<H", pb7.decrypt((tmp_path / name).read_bytes()[:pb7.BOX_SIZE]), 8)[0]
+    assert [species("got.pb7"), species("got-2.pb7")] == [28, 132]

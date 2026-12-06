@@ -8,7 +8,6 @@ passphrase is 64 bytes (main.bin 0x006c3ec8), so --pw-mode raw is the default. d
 import argparse
 import json
 import os
-import subprocess
 import sys
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -18,30 +17,18 @@ if os.path.isdir(BUNDLED_LDN):
     sys.path.insert(0, BUNDLED_LDN)
 
 import trio
-import ldn
+from pokeldn.ldn import api as ldn
 from pokeldn.host_support import open_output
-from pokeldn.ldn.transport import board_radio, find_ap_phy
+from pokeldn.ldn.transport import find_ap_phy, cleanup_stale_vifs as cleanup_stale
 from pokeldn.host_support import resolve_keys, needs_root
+from pokeldn import launcher
 from pokeldn.swsh import PASSPHRASE
-
-STALE_VIFS = ["ldn", "ldn-mon", "ldn-tap", "ldnclient"]
 
 KNOWN = {0x0100000011D90000: "BDSP"}
 
 
-def cleanup_stale():
-    if board_radio():
-        return
-    for name in STALE_VIFS:
-        subprocess.run(["iw", "dev", name, "del"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
 def describe(net):
-    tag = KNOWN.get(net.local_communication_id, "")
-    return (f"comm_id=0x{net.local_communication_id:016x}{' (' + tag + ')' if tag else ''} "
-            f"scene={net.scene_id} version={net.version} app_version={net.app_version} "
-            f"ch={net.channel} {net.num_participants}/{net.max_participants}")
+    return launcher.describe_network(net, KNOWN.get(net.local_communication_id, ""))
 
 
 def facts_of(net):
@@ -69,12 +56,11 @@ def build_parser():
     ap.add_argument("--comm-id", default=None,
                     help="local_communication_id to join, hex. Omit to report every network seen "
                          "and join the only unknown one, which is what a first run wants")
-    ap.add_argument("--keys", default="~/.switch/prod.keys")
-    ap.add_argument("--phy", default="auto")
-    ap.add_argument("--ifname", default="ldnclient")
+    launcher.add_radio_arguments(ap, capture=None)
+    launcher.add_linux_arguments(ap)
     ap.add_argument("--channels", default="1,6,11,36,40,44,48")
     ap.add_argument("--dwell", type=float, default=1.5)
-    ap.add_argument("--name", default="PkCamp", help="our display name in the session")
+    ap.add_argument("--name", default="POKELDN", help="our display name in the session")
     ap.add_argument("--pw-mode", default="raw", choices=["raw", "pad64", "all"],
                     help="the passphrase is 64 bytes already; pad64 is a no-op kept for symmetry")
     ap.add_argument("--passphrase", default=None, help="override, as ASCII")

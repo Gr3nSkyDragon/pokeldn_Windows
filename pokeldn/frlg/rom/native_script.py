@@ -266,14 +266,6 @@ def build_save_payload(*, base=RESIDENT_BASE, size=SAVE_PAYLOAD_SIZE,
     return bytes(blob)
 
 
-def save_write_chunks(blob, *, offset=SAVE_PAYLOAD_OFFSET, limit=None):
-    """-> [(offset, bytes)]: the blob split into `MAX_SAVE_WRITE_BYTES` save-write sessions."""
-    from pokeldn.frlg.rom.buffer_script import MAX_SAVE_WRITE_BYTES
-    limit = MAX_SAVE_WRITE_BYTES if limit is None else int(limit)
-    blob = bytes(blob)
-    return [(offset + at, blob[at:at + limit]) for at in range(0, len(blob), limit)]
-
-
 def build_loader_script(*, base=RESIDENT_BASE, size=SAVE_PAYLOAD_SIZE,
                         offset=SAVE_PAYLOAD_OFFSET, magic=SAVE_PAYLOAD_MAGIC,
                         sav2_pointer=None, scratch=SCRATCH, sound=SE_SUCCESS, build=None):
@@ -615,7 +607,10 @@ def emulate(code, *, base=SCRATCH, memory=None, instruction_limit=_INSTRUCTION_L
     from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_HOOK_CODE, UcError
     from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_SP, UC_ARM_REG_LR
 
+    from pokeldn.frlg.rom.buffer_script import TCG_BUFFER
+
     uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+    uc.ctl_set_tcg_buffer_size(TCG_BUFFER)
     uc.mem_map(_EWRAM, _EWRAM_SIZE)
     uc.mem_map(_IWRAM, _IWRAM_SIZE)
     uc.mem_map(_RETURN & ~0xFFF, 0x1000)

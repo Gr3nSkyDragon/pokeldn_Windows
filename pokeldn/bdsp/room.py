@@ -7,6 +7,7 @@ structs are `pokeldn.bdsp.netdata`, generated from opendpr (docs/bdsp_protocol.m
 import struct
 
 from pokeldn.bdsp.netdata import FIELDS, NAMES, OPAQUE
+from pokeldn import trainer_language
 
 HEADER_SIZE = 3
 
@@ -261,8 +262,8 @@ TRADE_POKE_CHECK_OK = 0x46        # NetDataTradePokeCheckOkData
 TRADE_READY_OK = 0x21             # NetDataTradeReadyOkData: past this the console writes its save
 TRADE_TRANER = 0x24               # NetDataTradeTranerData
 TRADE_POKE = 0x13                 # NetTradePokeData: a whole Pokemon, 328 bytes
-RETURN_SELECT = 0x45              # NetDataReturnSelectData: back in the select window after a
-                                  # trade, once a second; answering it changes nothing
+RETURN_SELECT = 0x45              # NetDataReturnSelectData: a round reset; {0} answers a {1}
+                                  # or a 0x21 landing in the select window (docs/bdsp_trade.md)
 
 
 def parse_trade_traner(body):
@@ -276,6 +277,14 @@ def parse_trade_traner(body):
             "trainer_id": trainer_id32 & 0xFFFF, "secret_id": trainer_id32 >> 16,
             "casset_version": casset, "lang_id": lang,
             "slack": bytes(body[16:26]).hex()}
+
+
+def traner_trainer(body):
+    """-> the trainer a `TradeTranerData` names, as pokeldn.for_receiver takes it: id pair, version, language
+    and name. It carries no gender (docs/bdsp_trade.md)."""
+    t = parse_trade_traner(body)
+    return {"ot": t["name"], "tid": t["trainer_id"], "sid": t["secret_id"], "version": t["casset_version"],
+            "language": t["lang_id"]}
 
 
 TRADE_TRANER_SIZE = 32
@@ -295,7 +304,9 @@ def build_trade_poke(pb8):
 
 def build_trade_traner(name, trainer_id, secret_id, casset_version=0x31, lang_id=3,
                        slack=CONSOLE_SLACK):
-    """The marshalled 32-byte record; the defaults are a French console's own."""
+    """The marshalled 32-byte record; the defaults are a French console's own, the language one that
+    draws the name."""
+    lang_id = trainer_language.for_name(name, lang_id)
     encoded = name.encode("utf-16-le")
     if len(encoded) + 2 > TRADE_TRANER_NAME_SIZE:
         raise ValueError(f"{name!r} is too long for the {TRADE_TRANER_NAME_SIZE}-byte name field")
@@ -340,6 +351,13 @@ def mirror_trade_state(their_state):
     return their_state
 
 
+def repeats_trade_state(their_state):
+    """-> whether our security state is still re-said: the answer to a console's SEND_READYOK lands
+    in its WAIT_READYOK in either role, and a later repeat can land in its select window and cancel
+    the next round (docs/bdsp_trade.md, The completed trade)."""
+    return their_state is not None and their_state < TRADE_STATE_SEND_READYOK
+
+
 def build_trade_ready_ok(trade_state=TRADE_STATE_WAIT, is_trade_ok=0):
     """The 0x21 that lets the console write its save; only `tradeState` is read
     [`TradeSelectPokeModel$$ReciveReadyOk` main.bin 0x1cd4860]. Defaults give the console's own
@@ -380,10 +398,6 @@ def build_talk_reserve_result(can_talk=1, is_recruitment=1, emoticon_state=STATE
     reboot. `IsCanTalk` decides it (docs/bdsp_protocol.md)."""
     return build_fields(TALK_RESERVE_RESULT, can_talk & 0xFF, is_recruitment & 0xFF,
                         emoticon_state & 0xFF)
-
-
-def build_emotion(emotion_id):
-    return build_fields(EMOTION, emotion_id & 0xFF)
 
 
 def answer(message, state=STATE_NONE, is_recruitment=0, match_wait=False):

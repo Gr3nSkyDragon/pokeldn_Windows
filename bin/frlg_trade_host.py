@@ -17,12 +17,13 @@ if os.path.isdir(os.path.join(BUNDLED_LDN, "ldn")):
     sys.path.insert(0, BUNDLED_LDN)
 
 from pokeldn import pokemon as pokemon_service
-from pokeldn.host_support import needs_root
 from pokeldn.frlg import config as configmod, host_cli  # noqa: E402
 from pokeldn.frlg.link import trade_runtime  # noqa: E402
 from pokeldn.frlg.link import beacon as beaconmod
-from pokeldn.ldn import transport  # noqa: E402
 from pokeldn.frlg.link.host_app import HostApplication  # noqa: E402
+from pokeldn.online import session as online  # noqa: E402
+from pokeldn import launcher, for_receiver, trade_back  # noqa: E402
+from pokeldn.frlg.link import trade as tradeproto  # noqa: E402
 
 
 def build_parser(file_config=None, *, shared_path=None, local_path=None):
@@ -34,6 +35,7 @@ def build_parser(file_config=None, *, shared_path=None, local_path=None):
                         help="1..6 host party .pk3/.ek3 files")
     parser.add_argument("-o", "--out", default="received.pk3",
                         help="received-mon output path")
+    launcher.add_save_shown_argument(parser)
     parser.add_argument("--out-size", type=int, choices=(80, 100), default=100)
     parser.add_argument("--out-format", choices=("pk3", "ek3"), default="pk3")
     parser.add_argument("--slot", type=int, default=1,
@@ -106,6 +108,14 @@ def build_parser(file_config=None, *, shared_path=None, local_path=None):
         "--link-player-idle-frames", type=int, default=None, metavar="N",
         help=("diagnostic: quiet console polls after the LinkPlayer exchange "
               "before the leader starts the trainer-card exchange itself"))
+    parser.add_argument(
+        "--save-rounds", type=int, default=None, metavar="N",
+        help=("post-trade standby rounds before the parties are exchanged again; default 6, "
+              "the Switch FireRed count, and 5 with --version emerald (docs/rse_link.md, Trade)"))
+    launcher.add_hold_after_trade_argument(parser, host=True)
+    online.add_arguments(parser)
+    trade_back.add_arguments(parser)
+    for_receiver.add_owns_argument(parser)
     host_cli.add_host_config_arguments(
         parser, shared_path=shared_path, local_path=local_path)
     host_cli.add_host_arguments(
@@ -145,18 +155,36 @@ def build_run_config(parser, args):
             args.slot = 0
         args.trades = 1
         args.slots = ""
+    slots, trades = _offered_slots(parser, args), args.trades
+    if args.trade_back:
+        slots, trades = tuple(tradeproto.trade_back_slots(slots)), trades * 2
     try:
         plan = configmod.TradePlan(
             party_paths=tuple(args.party), output_path=args.out,
             output_size=args.out_size, output_format=args.out_format,
-            trade_slot=args.slot, offered_slots=_offered_slots(parser, args),
-            trades=args.trades, anim_delay=args.anim_delay,
+            trade_slot=args.slot, offered_slots=slots,
+            trades=trades, anim_delay=args.anim_delay,
             player_ids_repeat_frames=args.player_ids_repeat_frames,
             link_player_idle_frames=args.link_player_idle_frames,
-            trust_pia=args.trust_pia)
+            save_rounds=_save_rounds(args), trust_pia=args.trust_pia,
+            shown_path=args.save_shown, owned=_owned(args))
         return configmod.TradeRunConfig(profile, plan, ldn, options)
     except ValueError as exc:
         parser.error(str(exc))
+
+
+def _owned(args):
+    """--receiver-owns in a trade: a battle, a Union Room chat or an online partner offers none of ours."""
+    if args.online or args.colosseum or args.union_room:
+        return ()
+    return tuple(sorted(for_receiver.owns(args)))
+
+
+def _save_rounds(args):
+    # Emerald's trade.c runs five post-trade standbys, also in the Switch build [docs/rse_link.md, Trade].
+    if args.save_rounds is None and args.version == "emerald":
+        return 5
+    return args.save_rounds
 
 
 def main(argv=None):
@@ -169,7 +197,13 @@ def main(argv=None):
     parser = build_parser(
         file_config, shared_path=shared_path, local_path=local_path)
     args = parser.parse_args(argv)
-    if args.party and not getattr(args, "print_effective_config", False):
+    trade_back.check(parser, args, "party", "--online", "--colosseum", "--union-room")
+    if args.online:
+        # The consoles see each other's parties; ours only fills the trainer card's slot.
+        if args.party:
+            print("[online] the partner's party is offered; the MON files are ignored")
+        args.party, args.slot, args.slots, args.trades = [online_placeholder()], 0, "", 1
+    elif args.party and not getattr(args, "print_effective_config", False):
         args.party = [pokemon_service.prepare_file("frlg", p) for p in args.party]
     if args.print_effective_config:
         host_cli.build_host_config(parser, args)
@@ -179,12 +213,26 @@ def main(argv=None):
         parser.error("the following arguments are required: MON")
     if not args.live:
         parser.error("hosting only supports live mode; omit --no-live")
-    if needs_root():
-        parser.error("live LDN hosting requires root; run with sudo -E")
+    factory = host_cli.transport_factory(parser, args)
     run_config = build_run_config(parser, args)
-    joined = HostApplication(
-        run_config, log=trade_runtime.ConsoleLog(args.verbose)).run()
+    partner = online.partner("frlg", args, name=run_config.profile.to_link_player().name)
+    try:
+        joined = HostApplication(
+            run_config, log=trade_runtime.ConsoleLog(args.verbose), partner=partner,
+            transport_factory=factory, hold_after_trade=args.hold_after_trade).run()
+    finally:
+        if partner:
+            partner.close()
     return 0 if joined else 130
+
+
+def online_placeholder():
+    """An empty 100-byte party slot in a file, for the run plan's party."""
+    from pokeldn.app.paths import SESSION
+    path = SESSION / "offers" / "frlg-online-placeholder.pk3"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(100))
+    return str(path)
 
 
 if __name__ == "__main__":

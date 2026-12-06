@@ -7,12 +7,14 @@ import zlib
 
 from pokeldn import gen8
 from pokeldn.swsh import pokemon
+from pokeldn import trainer_language
 
 PAYLOAD_LENGTH = 3456
 FRAGMENT_COUNT = 3
 
 PARTY_OFFSET = 0
-PARTY_COUNT_OFFSET = PARTY_OFFSET + pokemon.PARTY_BLOCK          # 0x810
+PARTY_COUNT_OFFSET = PARTY_OFFSET + pokemon.PARTY_BLOCK          # 0x810, u8 [0x00785134]
+PARTY_SLOT_OFFSET = PARTY_COUNT_OFFSET + 1                       # 0x811, u8 party slot index; 0x812 u16 zero
 MY_STATUS_OFFSET = PARTY_COUNT_OFFSET + 4                        # 0x814
 MY_STATUS_LENGTH = 272
 TRAINER_CARD_OFFSET = MY_STATUS_OFFSET + MY_STATUS_LENGTH        # 0x924
@@ -28,6 +30,7 @@ MY_STATUS_TID = 0xA0
 MY_STATUS_SID = 0xA2
 MY_STATUS_GAME = 0xA4
 MY_STATUS_GENDER = 0xA5
+MY_STATUS_LANGUAGE = 0xA7
 MY_STATUS_NAME = 0xB0
 # into TrainerCard, from `TrainerCard8.cs`
 TRAINER_CARD_NAME = 0x00
@@ -78,21 +81,31 @@ def _text(data, offset):
     return data[offset:offset + NAME_LENGTH].decode("utf-16-le", "replace").split("\x00")[0]
 
 
-def read(payload):
-    """-> the party and the trainer behind it. `party` is `swsh.pokemon.party`'s six slots."""
+def trainer(payload):
+    """The save's OT and raw 16-bit IDs from MyStatus, independent of the party's owners."""
     if len(payload) != PAYLOAD_LENGTH:
         raise ValueError(f"{len(payload)} bytes, expected {PAYLOAD_LENGTH}")
     status = payload[MY_STATUS_OFFSET:MY_STATUS_OFFSET + MY_STATUS_LENGTH]
+    tid, sid = struct.unpack_from("<HH", status, MY_STATUS_TID)
+    return {"ot": _text(status, MY_STATUS_NAME), "tid": tid, "sid": sid,
+            "version": status[MY_STATUS_GAME], "gender": status[MY_STATUS_GENDER],
+            "language": status[MY_STATUS_LANGUAGE]}
+
+
+def read(payload):
+    """-> the party and the trainer behind it. `party` is `swsh.pokemon.party`'s six slots."""
+    owner = trainer(payload)
     card = payload[TRAINER_CARD_OFFSET:TRAINER_CARD_OFFSET + TRAINER_CARD_LENGTH]
     year, month, day = struct.unpack_from("<HBB", card, TRAINER_CARD_STARTED)
     return {
         "party": pokemon.party(payload[PARTY_OFFSET:PARTY_OFFSET + pokemon.PARTY_BLOCK]),
-        "party_count": struct.unpack_from("<I", payload, PARTY_COUNT_OFFSET)[0],
-        "trainer_name": _text(status, MY_STATUS_NAME),
-        "trainer_id": struct.unpack_from("<H", status, MY_STATUS_TID)[0],
-        "secret_id": struct.unpack_from("<H", status, MY_STATUS_SID)[0],
-        "game": status[MY_STATUS_GAME],
-        "gender": status[MY_STATUS_GENDER],
+        "party_count": payload[PARTY_COUNT_OFFSET],
+        "party_slot": payload[PARTY_SLOT_OFFSET],
+        "trainer_name": owner["ot"],
+        "trainer_id": owner["tid"],
+        "secret_id": owner["sid"],
+        "game": owner["version"],
+        "gender": owner["gender"],
         "card_name": _text(card, TRAINER_CARD_NAME),
         "card_language": card[TRAINER_CARD_LANGUAGE],
         "started": (year, month, day),
@@ -192,6 +205,12 @@ def rewrite(payload, *, trainer_name=None, trainer_id=None, secret_id=None, old_
         out[tc:tc + NAME_LENGTH] = encoded
         at = TAIL_OFFSET + TAIL_NAME_OFFSET
         out[at:at + TAIL_NAME_LENGTH] = encoded[:TAIL_NAME_LENGTH]
+        ms_lang = MY_STATUS_OFFSET + MY_STATUS_LANGUAGE
+        language = trainer_language.for_name(trainer_name, out[ms_lang])
+        if language != out[ms_lang]:
+            out[ms_lang] = out[TRAINER_CARD_OFFSET + TRAINER_CARD_LANGUAGE] = language
+            at = TAIL_OFFSET + TAIL_APPEARANCE                   # bits 2-5, the language
+            out[at] = out[at] & ~0x3C | (language & 0xF) << 2
 
     for value, at, length, what in ((device_id, TAIL_DEVICE_ID, DEVICE_ID_LENGTH, "device id"),
                                     (account_uid, TAIL_ACCOUNT_UID, ACCOUNT_UID_LENGTH, "account uid"),
@@ -218,7 +237,7 @@ def rewrite(payload, *, trainer_name=None, trainer_id=None, secret_id=None, old_
         for slot in range(pokemon.PARTY_SLOTS):
             at = slot * gen8.SIZE_PARTY
             raw = bytes(out[at:at + gen8.SIZE_PARTY])
-            if struct.unpack_from("<I", raw, 0)[0] == 0:        # an empty slot stays empty
+            if gen8.is_empty(raw):        # an empty slot stays empty
                 continue
             out[at:at + gen8.SIZE_PARTY] = pokemon.build_from(raw, **edits)
     return bytes(out)

@@ -6,7 +6,6 @@ of the passphrase's padding (docs/bdsp_session.md).
 """
 import argparse
 import os
-import subprocess
 import sys
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -16,12 +15,11 @@ if os.path.isdir(BUNDLED_LDN):
     sys.path.insert(0, BUNDLED_LDN)
 
 import trio
-import ldn
+from pokeldn.ldn import api as ldn
 from pokeldn.host_support import open_output
-from pokeldn.ldn.transport import board_radio, find_ap_phy
+from pokeldn.ldn.transport import find_ap_phy, cleanup_stale_vifs as cleanup_stale
 from pokeldn.host_support import resolve_keys, needs_root
-
-STALE_VIFS = ["ldn", "ldn-mon", "ldn-tap", "ldnclient"]
+from pokeldn import launcher
 
 # NintendoClients wiki, "LDN Passphrases", row "Pokemon Brilliant Diamond"; Shining Pearl shares its
 # local_communication_id and so its passphrase.
@@ -39,18 +37,8 @@ def pw_variants(base, mode):
     return [(mode, v[mode])]
 
 
-def cleanup_stale():
-    if board_radio():
-        return
-    for name in STALE_VIFS:
-        subprocess.run(["iw", "dev", name, "del"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
 def describe(net):
-    return (f"comm_id=0x{net.local_communication_id:016x} scene={net.scene_id} "
-            f"version={net.version} app_version={net.app_version} ch={net.channel} "
-            f"{net.num_participants}/{net.max_participants}")
+    return launcher.describe_network(net)
 
 
 def build_parser():
@@ -58,12 +46,11 @@ def build_parser():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--comm-id", default="0100000011d90000",
                     help="local_communication_id to join, hex (default: BDSP)")
-    ap.add_argument("--keys", default="~/.switch/prod.keys")
-    ap.add_argument("--phy", default="auto")
-    ap.add_argument("--ifname", default="ldnclient")
+    launcher.add_radio_arguments(ap, capture=None)
+    launcher.add_linux_arguments(ap)
     ap.add_argument("--channels", default="1,6,11,36,40,44,48")
     ap.add_argument("--dwell", type=float, default=0.8)
-    ap.add_argument("--name", default="PkCamp", help="our display name in the session")
+    ap.add_argument("--name", default="POKELDN", help="our display name in the session")
     ap.add_argument("--pw-mode", default="all", choices=["all", "raw", "pad64", "pad32"])
     ap.add_argument("--passphrase", default=None,
                     help="override, as ASCII (default: the BDSP wiki value)")

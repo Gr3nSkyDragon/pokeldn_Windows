@@ -261,6 +261,23 @@ def test_a_finished_ladder_is_not_a_stalled_one():
     assert swsh_connect.LADDER_FINAL_PHASE == 4
 
 
+def test_a_ladder_waiting_on_a_legendary_countdown_gets_our_pair_at_a_current_clock():
+    """An emulated Shield sat at `02000200` for 53 s while our last pair aged; re-sent once a second
+    at the elapsed clock, it published `02000300` 2.4 s later (docs/swsh_trade.md)."""
+    env = swsh_connect.CONFIRMATION_ENVELOPE
+    st = {"ladder_finished": False, "confirm_seen_at": 46.93, "confirm_last_step": 46.93,
+          "ladder_refreshed": None, "rpc_pair_sent": set()}
+    assert swsh_connect.ladder_refresh(st, 48.0, 1.0) is None, "our pair was never answered"
+    st["rpc_pair_sent"].add(env)
+    assert swsh_connect.ladder_refresh(st, 47.5, 1.0) is None, "the ladder is still moving"
+    assert swsh_connect.ladder_refresh(st, 47.96, 1.0) == 62
+    assert swsh_connect.ladder_refresh(st, 48.5, 1.0) is None, "one refresh per period"
+    assert swsh_connect.ladder_refresh(st, 49.03, 1.0) == 126
+    assert swsh_connect.ladder_refresh(st, 60.0, 0.0) is None, "the flag is off"
+    st["ladder_finished"] = True
+    assert swsh_connect.ladder_refresh(st, 70.0, 1.0) is None, "phase 4 waits on nothing"
+
+
 class _OfferArgs:
     """The four flags `offer_edits` reads, with the launcher's own defaults."""
 
@@ -276,10 +293,10 @@ def test_no_offer_flags_means_the_record_goes_as_it_came():
 
 
 def test_the_offer_flags_become_gen8_write_fields():
-    args = _OfferArgs(offer_species=25, offer_nickname="PKCAMP", offer_ot="PkCamp",
+    args = _OfferArgs(offer_species=25, offer_nickname="POKELDN", offer_ot="POKELDN",
                       offer_ivs="31,31,31,31,31,31")
-    assert swsh_connect.offer_edits(args) == {"species": 25, "nickname": "PKCAMP",
-                                              "ot_name": "PkCamp", "ivs": [31] * 6}
+    assert swsh_connect.offer_edits(args) == {"species": 25, "nickname": "POKELDN",
+                                              "ot_name": "POKELDN", "ivs": [31] * 6}
 
 
 def test_an_ability_and_four_moves_ride_with_the_species():
@@ -330,3 +347,47 @@ def test_a_record_loads_from_any_of_the_four_shapes_a_pk8_file_takes():
         assert len(loaded) == gen8.SIZE_PARTY
         assert gen8.read(loaded)["species"] == 841
     assert gen8.load(stored_plain)[:gen8.SIZE_STORED] == stored_plain
+
+
+# A retail Sword hosting, leaving after its player backed out (sx79_2): its update session before the
+# leave (seq 3, state 0), the one it rebroadcast for 10 s after MIGRATION_START (seq 4, state 1),
+# and the START_HOST_MIGRATION it repeated for 10 s more before closing its network.
+_SEATS = ("9c8299d67af514eea3c27b5900000000000048f120229beb0200000000000000a9fe33013039000000a9fe33"
+          "0230390000010000000000000000ff0000000000000000ff0000000000000000ff0000000000000000ff0000"
+          "000000000000ff0000000000000000ff")
+HOSTING_SWORD_SEQ3 = bytes.fromhex("01114900000000000000000003000000" + _SEATS + "00")
+HOSTING_SWORD_LEAVING = bytes.fromhex("01114900000000000000000004000000" + _SEATS + "01")
+HOSTING_SWORD_CLOSING = bytes.fromhex("01130000000000000000000000000000")
+
+
+def test_a_leaving_host_is_acked_then_left_and_a_staying_one_is_not():
+    assert swsh_connect.departure_step(HOSTING_SWORD_SEQ3) is None
+    kind, ack = swsh_connect.departure_step(HOSTING_SWORD_LEAVING)
+    assert kind == "ack" and lp.parse_ack(ack) == 4
+    h, header, body = _read_back(_ack(seq=lp.parse_ack(ack)))
+    assert body == ack and header["protocol"] == lp.PROTOCOL
+    assert swsh_connect.departure_step(HOSTING_SWORD_CLOSING) == ("leave", None)
+    assert swsh_connect.departure_step(b"\x01") is None
+
+
+def test_the_app_s_trade_preset_keeps_the_chosen_pokemon_s_nickname(tmp_path, monkeypatch):
+    """The app runs `--preset trade --offer-file`; the record the player picked must reach the
+    console with its own nickname. The preset once renamed every offer POKELDN."""
+    from test_swsh_trade_payload import a_payload
+    from pokeldn import pokemon as pokemon_service
+    from pokeldn.swsh import pokemon
+
+    raw = pokemon.build_from(a_payload(count=1)[:gen8.SIZE_PARTY], nickname="Sparky")
+    offer = tmp_path / "offer.pk8"
+    offer.write_bytes(raw)
+    sent = {}
+
+    def prepare_file(game, path, fresh=False, transform=None):
+        sent["record"] = transform(pokemon.encrypt(gen8.load(offer.read_bytes())))
+        return path
+
+    monkeypatch.setattr(pokemon_service, "prepare_file", prepare_file)
+    monkeypatch.setattr(swsh_connect, "needs_root", lambda: False)
+    monkeypatch.setattr(swsh_connect.trio, "run", lambda *a: 0)
+    swsh_connect.main(["--preset", "trade", "--offer-file", str(offer), "--keys", "unused"])
+    assert pokemon.read(sent["record"])["nickname"] == "Sparky"

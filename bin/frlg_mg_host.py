@@ -8,7 +8,6 @@ Cards -> Friend; the delivery man in any Pokemon Center hands the gift over.
 """
 
 import argparse
-import functools
 import os
 import sys
 
@@ -20,17 +19,16 @@ BUNDLED_LDN = os.path.join(PROJECT_ROOT, "vendor", "LDN")
 if os.path.isdir(os.path.join(BUNDLED_LDN, "ldn")):
     sys.path.insert(0, BUNDLED_LDN)
 
-from pokeldn.host_support import needs_root
 from pokeldn.frlg import config as configmod, host_cli  # noqa: E402
 from pokeldn.frlg.gift import gift_artifact, gift_registry, wonder_news  # noqa: E402
 from pokeldn.frlg.link import trade_runtime  # noqa: E402
 from pokeldn.frlg.rom import buffer_script, builds, native_script  # noqa: E402
 from pokeldn.frlg.text import easychat  # noqa: E402
 from pokeldn.frlg.gift.host_mg_app import (  # noqa: E402
-    BufferScriptHostApplication, MysteryGiftHostApplication, WonderNewsHostApplication)
+    BufferScriptHostApplication, MysteryGiftHostApplication, RomTransferHostApplication,
+    SaveTransferHostApplication, WonderNewsHostApplication)
 from pokeldn.frlg.gift import wonder_card_events  # noqa: E402
 from pokeldn.frlg.gift.wonder_card import GIFT_BEAST_CUTSCENE  # noqa: E402
-from pokeldn.ldn import ldn_mitm_host, transport  # noqa: E402
 
 HOST_GIFT_CHOICES = gift_registry.GIFT_REGISTRY.live_choices
 
@@ -65,6 +63,44 @@ def build_parser(file_config=None, *, shared_path=None, local_path=None):
         "--gift", choices=gift_registry.GIFT_REGISTRY.live_choices,
         default=GIFT_BEAST_CUTSCENE,
         help=gift_registry.GIFT_REGISTRY.format_live_gift_help())
+    payload_group.add_argument("--gift-file", help="a complete FRLG .pokegift file, or a .wc3 Wonder Card")
+    parser.add_argument("--export-gift", metavar="FILE",
+                        help="save a .pokegift file and exit without using the radio")
+    parser.add_argument("--save-to-board", action="store_true",
+                        help="store the gift on the ESP32 board, which then hosts it for every console "
+                             "that joins, with no computer, at every power-up, and exit")
+    payload_group.add_argument(
+        "--save-backup", metavar="FILE",
+        help=("copy the console's whole 128 KB save into FILE (.sav); the console's save is not "
+              "changed [docs/frlg_gift.md, Save backup and restore]"))
+    payload_group.add_argument(
+        "--save-restore", metavar="FILE",
+        help=("write the .sav FILE onto the console: beside its newest save, every sector read "
+              "back, then the game loads it and saves; anything short of that keeps the old save"))
+    payload_group.add_argument(
+        "--save-restore-emerald", metavar="FILE",
+        help=("write the Emerald .sav FILE beside the console's newest save and stop there, for an "
+              "Emerald ROM transfer after it; the running game keeps its own save "
+              "[docs/rse_switch_build.md, Delivery without Atmosphere]"))
+    payload_group.add_argument(
+        "--rom-transfer", metavar="ROM",
+        help=("write the .gba ROM into the console's ROM copy, then soft-reset into it; it lasts "
+              "until the game is relaunched [docs/rse_switch_build.md, Delivery without Atmosphere]"))
+    parser.add_argument(
+        "--rom-live", metavar="FILE",
+        help=("with --rom-transfer: a JSON {game code: [block, ...]} of the ROM blocks the console's "
+              "own session runs from, in place of the measured ones the package carries"))
+    parser.add_argument(
+        "--rom-base", metavar="ROM",
+        help=("with --rom-transfer: the console's own cartridge ROM (from its RomFS); the stream "
+              "then goes as LZMA against the console's copy, about a third of the bytes; 'none': "
+              "LZMA with no cartridge, about half of them"))
+    parser.add_argument(
+        "--rom-no-boot", action="store_true",
+        help="with --rom-transfer: write and check every block, then end the session without booting")
+    parser.add_argument(
+        "--save-resume-dir", metavar="DIR",
+        help="with --save-backup: keep a backup the link cut short here; the next one goes on from it")
     payload_group.add_argument(
         "--news", nargs="?", const=wonder_news.DEFAULT_NEWS, default=None,
         choices=wonder_news.news_choices(), metavar="NAME",
@@ -235,7 +271,7 @@ def build_parser(file_config=None, *, shared_path=None, local_path=None):
               "function that returns nothing, such as SeedRng, this is the only evidence the call "
               "did what it was called for" % (builds.BPRF.rng, builds.BPRE.rng)))
     parser.add_argument(
-        "--expect-console", choices=("firered", "leafgreen"), default=None,
+        "--expect-console", choices=("firered", "leafgreen", "emerald"), default=None,
         help=("refuse the session unless the console that joins is this cartridge, checked "
               "against the version in its game data. Nothing is sent on a mismatch"))
     parser.add_argument(
@@ -322,6 +358,14 @@ def build_parser(file_config=None, *, shared_path=None, local_path=None):
         help=("with --buffer-script flash-write: the 4 KB flash sector (0..31) swi 0x48 writes. "
               "Sectors 0..27 are the two save bands and need --write-unsafe; 28..31 are outside "
               "both"))
+    parser.add_argument(
+        "--rom-fold-n", type=lambda v: int(v, 0), default=None, metavar="N",
+        help=("with --buffer-script rom-reset-probe: the 4 KB block in the ROM copy to write, "
+              "0..0xFFF; the address is 0x08000000 + N * 0x1000. The payload writes a pattern there "
+              "and soft-resets; needs --write-unsafe"))
+    parser.add_argument(
+        "--rom-fill-base", type=lambda v: int(v, 0), default=0x454D4552, metavar="WORD",
+        help="with --buffer-script rom-reset-probe: word[0] of the pattern (default 'EMER')")
     parser.add_argument(
         "--flash-fill-base", type=lambda v: int(v, 0), default=0x46570000, metavar="WORD",
         help="with --buffer-script flash-write: word[0] of the pattern the console composes")
@@ -421,6 +465,12 @@ def build_parser(file_config=None, *, shared_path=None, local_path=None):
               "are %s, named in the order the ROM draws them - which is not the order the summary\n"
               "screen shows."
               % (wonder_card_events.GIFT_RNG_MON_HUNT, ", ".join(native_script.IV_FIELDS))))
+    parser.add_argument(
+        "--event-pokemon", metavar="NAME", default=None,
+        help=("with --gift %s: a fresh copy of a Gen 3 distribution, made by PKHeX by that event's\n"
+              "own PID/IV method, e.g. \"WISHMKR Jirachi\", \"10 ANIV Pikachu\", \"Aura Mew\". The\n"
+              "release in --language is preferred. Without it the card sends a stored WISHMKR Jirachi."
+              % wonder_card_events.GIFT_EVENT_POKEMON))
     parser.add_argument(
         "--hunt-cap", type=lambda v: int(v, 0), default=None, metavar="N",
         help=("with --gift %s: how many states the stub may try before giving up and leaving the\n"
@@ -550,6 +600,21 @@ def _hunt_asked(args):
                                                args.ram_script_object))
 
 
+def _event_definition(parser, args):
+    """-> the event Pokemon card for --event-pokemon NAME, made now so a bad name fails here."""
+    if args.event_pokemon is None:
+        return None
+    if args.gift != wonder_card_events.GIFT_EVENT_POKEMON:
+        parser.error(f"--event-pokemon belongs to --gift {wonder_card_events.GIFT_EVENT_POKEMON}")
+    from pokeldn.pokemon import SERVICE, BuilderError
+    try:
+        pk3, summary = SERVICE.event(args.event_pokemon, configmod.LANGUAGES.get(args.language, 0))
+    except BuilderError as exc:
+        parser.error(str(exc))
+    print(f"event Pokemon: {summary}")
+    return wonder_card_events.build_event_pokemon_gift(pk3, name=args.event_pokemon)
+
+
 def _hunt_definition(parser, args):
     """-> the card the command line asked for, composed, or None to send the registered one.
     The cost is printed before anything is on the air [native_script.search_cost]."""
@@ -588,8 +653,31 @@ def _hunt_definition(parser, args):
 
 def build_run_config(parser, args):
     profile, ldn, role = host_cli.build_host_config(parser, args)
+    emerald = args.version == "emerald" or args.expect_console == "emerald"
+    if args.version in ("ruby", "sapphire"):
+        parser.error("Ruby and Sapphire have no Mystery Gift menu, only the e-Reader's Mystery "
+                     "Event (docs/rse.md)")
+    if emerald and not args.gift_file and (args.news is not None or args.buffer_script is not None
+                                           or args.gift != wonder_card_events.GIFT_EVENT_POKEMON):
+        parser.error("an Emerald console takes an Emerald --gift-file or --gift event-pokemon; the "
+                     "other presets, news and console code are FireRed's (docs/rse.md, Mystery Gift)")
     try:
-        if args.news is not None:
+        if args.gift_file and emerald:
+            from pokeldn import gifts
+            from pokeldn.rse.gifts import EmeraldPayload
+            payload = EmeraldPayload(gifts.load(args.gift_file, game="rse"), dump_file=args.dump_file)
+        elif args.gift_file:
+            from pokeldn import gifts
+            from pokeldn.frlg.gift.file import FilePayload
+            payload_prefixes = ("dump_", "create_mon_", "write_", "flash_", "scan_", "sum_",
+                                "table_", "trace_", "call_", "chain_", "svc_", "resident", "hunt_")
+            overrides = any(value != parser.get_default(key) for key, value in vars(args).items()
+                            if key != "dump_file" and (key.startswith(payload_prefixes)
+                            or key in ("questionnaire", "denied_message", "news_id")))
+            if overrides or getattr(args, "_flag_id_explicit", False):
+                parser.error("A gift file already defines its card, scripts and options; use it without payload overrides")
+            payload = FilePayload(gifts.load(args.gift_file, game="frlg"), dump_file=args.dump_file)
+        elif args.news is not None:
             if args.questionnaire is not None:
                 parser.error(
                     "--questionnaire gates a Wonder Card session; the News server script has no "
@@ -635,11 +723,13 @@ def build_run_config(parser, args):
                     buffer_script.SAVE_WRITE, buffer_script.CREATE_MON,
                     buffer_script.CALL_CHAIN, buffer_script.FLASH_WRITE,
                     buffer_script.FLASH_PATCH, buffer_script.SLOOP_SVC,
-                    buffer_script.INSTALL_RESIDENT):
+                    buffer_script.INSTALL_RESIDENT, buffer_script.ROM_RESET_PROBE):
                 parser.error(
                     f"--write-unsafe belongs to --buffer-script {buffer_script.SAVE_WRITE}, "
                     f"{buffer_script.CREATE_MON}, {buffer_script.CALL_CHAIN} and "
                     f"{buffer_script.FLASH_WRITE}, the four that write the console's memory")
+            if args.rom_fold_n is not None and args.buffer_script != buffer_script.ROM_RESET_PROBE:
+                parser.error(f"--rom-fold-n belongs to --buffer-script {buffer_script.ROM_RESET_PROBE}")
             if args.flash_sector is not None and args.buffer_script not in (
                     buffer_script.FLASH_WRITE, buffer_script.FLASH_READ):
                 parser.error(
@@ -713,6 +803,7 @@ def build_run_config(parser, args):
                 flash_footer=args.flash_footer, flash_id=args.flash_id,
                 flash_counter=args.flash_counter, flash_derive=args.flash_derive,
                 flash_counter_bias=args.flash_counter_bias,
+                rom_fold_n=args.rom_fold_n, rom_fill_base=args.rom_fill_base,
                 flash_position=args.flash_position,
                 flash_read_offset=args.flash_read_offset,
                 flash_patch_offset=args.flash_patch_offset,
@@ -757,10 +848,20 @@ def build_run_config(parser, args):
                 parser.error("--news-id is only meaningful with --news")
             phrase = (None if args.questionnaire is None
                       else easychat.parse_phrase(args.questionnaire))
-            payload = configmod.MysteryGiftPayload(
-                gift=args.gift, flag_id=gift_registry.resolve_flag_id(args),
-                questionnaire=phrase, denied_message=args.denied_message,
-                definition=_hunt_definition(parser, args))
+            definition = _event_definition(parser, args) or _hunt_definition(parser, args)
+            if emerald:
+                if phrase is not None or args.denied_message is not None:
+                    parser.error("--questionnaire gates a FireRed session; an Emerald session sends "
+                                 "no questionnaire check")
+                from pokeldn.rse.gifts import EmeraldPayload
+                payload = EmeraldPayload.composed(
+                    definition or gift_registry.GIFT_REGISTRY.entry(args.gift).definition,
+                    name=args.event_pokemon or wonder_card_events.DEFAULT_EVENT_POKEMON,
+                    flag_id=gift_registry.resolve_flag_id(args), dump_file=args.dump_file)
+            else:
+                payload = configmod.MysteryGiftPayload(
+                    gift=args.gift, flag_id=gift_registry.resolve_flag_id(args),
+                    questionnaire=phrase, denied_message=args.denied_message, definition=definition)
         return configmod.MysteryGiftRunConfig(
             profile=profile, ldn=ldn, role=role,
             payload=payload, expect_console=args.expect_console,
@@ -774,8 +875,107 @@ def build_run_config(parser, args):
             idle_timeout_seconds=args.idle_timeout,
             attempt_log_dir=args.attempt_log_dir,
             game_data_log=args.game_data_log)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         parser.error(str(exc))
+
+
+def _save_to_board(parser, args, config, plan):
+    """Stores the gift on the board as a portable beacon that answers each console's join itself
+    (docs/hardware_esp32.md, Portable beacon)."""
+    from pokeldn.frlg.gift import portable
+    from pokeldn.host_support import resolve_keys
+    from pokeldn.ldn import api, esp32, esp32_wlan
+    from pokeldn.app import screen
+    try:
+        app = portable.application(config, plan)
+        title, line, species = app._screen_card()
+        display = [*screen.gift_payloads(title, line, species=species),
+                   esp32.display_show_payload("gifted", screen.GIFTED_HOLD_S, "", screen.ascii_text(line))]
+        image = portable.build(config, plan, api.load_keys(resolve_keys(config.ldn.keys_path)),
+                               display=display)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"--save-to-board: {exc}", file=sys.stderr)
+        return 1
+    radio = esp32_wlan.use_from_environment(log=print)
+    if radio is None:
+        print("--save-to-board needs the ESP32 board: POKELDN_RADIO=esp32:auto", file=sys.stderr)
+        return 1
+    try:
+        if esp32.firmware_version(radio.hello()) < esp32.BEACON_HOST_FIRMWARE:
+            print("the board's firmware hosts no FireRed or LeafGreen gift; install radio firmware "
+                  f"{'.'.join(map(str, esp32.BEACON_HOST_FIRMWARE))} or later from the Board page",
+                  file=sys.stderr)
+            return 1
+        state = radio.store_beacon(image)
+    except (OSError, RuntimeError, esp32.RadioError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(f"saved on the board: {state.length} bytes. Unplug it and power it from any USB charger; "
+          "3 s after power-up it hosts the gift for every console that joins, until a computer "
+          "opens it.")
+    return 0
+
+
+def _save_session(parser, args, config):
+    if args.export_gift:
+        parser.error("--export-gift saves a gift; a save session sends none")
+    if args.save_restore_emerald:
+        from pokeldn.frlg.save import sav
+        try:
+            with open(args.save_restore_emerald, "rb") as handle:
+                sav.emerald_first(handle.read())
+        except (OSError, sav.SaveError) as exc:
+            parser.error(f"--save-restore-emerald: {exc}")
+    if args.save_restore:
+        from pokeldn.frlg.save import sav
+        try:
+            with open(args.save_restore, "rb") as handle:
+                summary = sav.describe(handle.read())
+        except (OSError, sav.SaveError) as exc:
+            parser.error(f"--save-restore: {exc}")
+        if not summary.sound:
+            parser.error("--save-restore: the save has no whole copy of a game in it")
+    app = SaveTransferHostApplication(
+        config, backup=args.save_backup, restore=args.save_restore or args.save_restore_emerald,
+        emerald=bool(args.save_restore_emerald),
+        resume_dir=args.save_resume_dir, transport_factory=host_cli.transport_factory(parser, args),
+        log=trade_runtime.ConsoleLog(args.verbose))
+    app.run()
+    if app.interrupted:
+        return 130
+    if app.idle_timed_out:
+        return 124
+    return 0 if app.delivery_succeeded else 1
+
+
+def _rom_session(parser, args, config):
+    import json
+    from pokeldn.frlg.gift import rom_transfer
+    if args.export_gift or args.save_to_board:
+        parser.error("--rom-transfer writes a ROM; it sends no gift")
+    try:
+        with open(args.rom_transfer, "rb") as handle:
+            image = handle.read()
+        base = None
+        if args.rom_base == "none":
+            base = b""
+        elif args.rom_base:
+            with open(args.rom_base, "rb") as handle:
+                base = handle.read()
+        rom_transfer.blocks_of(image)
+        live = rom_transfer.live_blocks(args.rom_live)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        parser.error(f"--rom-transfer: {exc}")
+    app = RomTransferHostApplication(
+        config, image=image, live=live, boot=not args.rom_no_boot, base=base,
+        transport_factory=host_cli.transport_factory(parser, args),
+        log=trade_runtime.ConsoleLog(args.verbose))
+    app.run()
+    if app.interrupted:
+        return 130
+    if app.idle_timed_out:
+        return 124
+    return 0 if app.delivery_succeeded else 1
 
 
 def main(argv=None):
@@ -792,17 +992,43 @@ def main(argv=None):
         host_cli.build_host_config(parser, args)
         print(host_cli.format_effective_config(args), end="")
         return 0
-    if not args.live:
+    if not args.live and not args.export_gift:
         parser.error("hosting only supports live mode; omit --no-live")
+    if args.save_resume_dir and not args.save_backup:
+        parser.error("--save-resume-dir goes with --save-backup")
+    if (args.rom_live or args.rom_no_boot or args.rom_base) and not args.rom_transfer:
+        parser.error("--rom-live, --rom-base and --rom-no-boot go with --rom-transfer")
     config = build_run_config(parser, args)
+    if args.rom_transfer:
+        return _rom_session(parser, args, config)
+    if args.save_backup or args.save_restore or args.save_restore_emerald:
+        if args.save_to_board:
+            parser.error("--save-to-board keeps a gift; a save session sends none")
+        return _save_session(parser, args, config)
     try:
         plan = configmod.plan_builds(config.payload, config.console_build, config.console_version)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.save_to_board:
+        if args.export_gift:
+            parser.error("--save-to-board and --export-gift are two different ends; pick one")
+        return _save_to_board(parser, args, config, plan)
+    if args.export_gift:
+        from pokeldn import gifts
+        from pokeldn.frlg.gift.file import from_payload
+        try:
+            gift = from_payload(config.payload, console_build=config.console_build,
+                                version=config.console_version)
+            gifts.save(args.export_gift, gift,
+                       build=None if config.console_build == "auto" else config.console_build)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print(f"Saved {args.export_gift}: {gift.summary}")
+        return 0
     distribution = None
-    if args.make_artifact and args.news is not None:
+    if args.make_artifact and plan.distribution.is_news:
         parser.error("--make-artifact disassembles a delivery RAM script; Wonder News has none")
-    if args.make_artifact and args.buffer_script is not None:
+    if args.make_artifact and plan.distribution.buffer_code is not None:
         parser.error(
             "--make-artifact disassembles a delivery RAM script; a buffer script has none")
     if args.make_artifact:
@@ -811,8 +1037,8 @@ def main(argv=None):
                          "build; name it with --console-build")
         distribution = plan.distribution
         # --hunt-* composes its own definition; the registry holds the default one.
-        definition = (config.payload.definition
-                      or gift_registry.GIFT_REGISTRY.entry(args.gift).definition)
+        definition = (config.payload.definition or
+                      (gift_registry.GIFT_REGISTRY.entry(args.gift).definition if not args.gift_file else None))
         try:
             artifact_path = gift_artifact.write_artifact(
                 args.artifact_dir, gift=args.gift, flag_id=config.payload.flag_id,
@@ -820,21 +1046,14 @@ def main(argv=None):
         except OSError as exc:
             parser.error(f"could not write --artifact-dir {args.artifact_dir!r}: {exc}")
         print(f"wrote Mystery Gift artifact: {artifact_path}")
-    factory = transport.HostTransport
-    if args.over_ip:
-        our_ip = None if args.over_ip == "auto" else args.over_ip
-        factory = functools.partial(ldn_mitm_host.IpHostTransport, our_ip=our_ip)
-        # functools.partial hides the class attribute the phy resolution reads.
-        factory.NEEDS_RADIO = False
-    elif needs_root():
-        parser.error("live LDN hosting requires root; run with sudo -E")
-    application = (WonderNewsHostApplication if args.news is not None
-                   else BufferScriptHostApplication if args.buffer_script is not None
+    factory = host_cli.transport_factory(parser, args)
+    application = (WonderNewsHostApplication if plan.distribution.is_news
+                   else BufferScriptHostApplication if plan.distribution.buffer_code is not None
                    else MysteryGiftHostApplication)
     app = application(
         config, plan=plan, transport_factory=factory,
         log=trade_runtime.ConsoleLog(args.verbose))
-    joined = app.run()
+    app.run()
     if app.interrupted:
         return 130
     if app.idle_timed_out:

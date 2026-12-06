@@ -21,7 +21,7 @@ def _info(**kw):
     args = dict(local_comm_id=COMM_ID, scene_id=22287, host_ip=HOST_IP,
                 host_mac=bytes.fromhex("021122334455"),
                 session_id=bytes(range(16)), advertise_data=b"\xde\xad\xbe\xef",
-                host_name=b"PkCamp")
+                host_name=b"POKELDN")
     args.update(kw)
     return ldn_mitm_host.build_network_info(**args)
 
@@ -56,7 +56,7 @@ def test_network_info_reads_back_through_the_joiner_side():
     assert ldn_mitm.host_mac(info) == bytes.fromhex("021122334455")
     assert ldn_mitm.advertise_data(info) == b"\xde\xad\xbe\xef"
     ip, mac, node_id, connected, name = ldn_mitm_host.read_node(info, 0)
-    assert (ip, node_id, connected, name) == (HOST_IP, 0, 1, b"PkCamp")
+    assert (ip, node_id, connected, name) == (HOST_IP, 0, 1, b"POKELDN")
     assert mac == bytes.fromhex("021122334455")
 
 
@@ -78,7 +78,7 @@ def _wait(predicate, seconds=3):
 
 @pytest.fixture
 def host():
-    h = ldn_mitm_host.IpHostTransport(app_data=b"\x01\x02\x03", nickname="PkCamp",
+    h = ldn_mitm_host.IpHostTransport(app_data=b"\x01\x02\x03", nickname="POKELDN",
                                       our_ip=HOST_IP, log=lambda *_a, **_k: None,
                                       discovery_port=DISCOVERY_PORT, pia_port=PIA_PORT)
     h.start()
@@ -103,14 +103,14 @@ def test_the_host_answers_a_scan_and_seats_a_join(host):
     tcp.connect((HOST_IP, DISCOVERY_PORT))
     tcp.sendall(ldn_mitm.build(
         ldn_mitm.CONNECT,
-        ldn_mitm.build_node_info(PEER_IP, bytes.fromhex("aabbccddeeff"), b"Ryujinx")))
+        ldn_mitm.build_node_info(PEER_IP, bytes.fromhex("aabbccddeeff"), b"PEER")))
     kind, synced = ldn_mitm.parse(tcp.recv(65535))
     assert kind == ldn_mitm.SYNC_NETWORK
     assert synced[ldn_mitm_host.OFF_NODE_COUNT] == 2
     assert ldn_mitm_host.read_node(synced, 1) == (
-        PEER_IP, bytes.fromhex("aabbccddeeff"), 1, 1, b"Ryujinx")
+        PEER_IP, bytes.fromhex("aabbccddeeff"), 1, 1, b"PEER")
     assert _wait(lambda: host.join_events == 1)
-    assert host.participants == [(1, PEER_IP, bytes.fromhex("aabbccddeeff"), b"Ryujinx")]
+    assert host.participants == [(1, PEER_IP, bytes.fromhex("aabbccddeeff"), b"PEER")]
     tcp.close()
     udp.close()
 
@@ -162,7 +162,7 @@ def test_a_station_that_leaves_frees_its_node_and_the_next_scan_says_so(host):
     tcp.connect((HOST_IP, DISCOVERY_PORT))          # connects from 127.0.0.1
     tcp.sendall(ldn_mitm.build(
         ldn_mitm.CONNECT,
-        ldn_mitm.build_node_info(PEER_IP, bytes.fromhex("02007f000002"), b"RyuPlayer")))
+        ldn_mitm.build_node_info(PEER_IP, bytes.fromhex("02007f000002"), b"PEER")))
     kind, synced = ldn_mitm.parse(tcp.recv(65535))   # advertises 127.0.0.2
     assert kind == ldn_mitm.SYNC_NETWORK
     assert synced[ldn_mitm_host.OFF_NODE_COUNT] == 2

@@ -4,7 +4,7 @@ follows it.
 
 docs/bdsp_session.md. Never pass --verbose to a live run; use --capture.
 """
-import argparse, json, os, pathlib, signal, socket, struct, sys, time, zlib
+import argparse, json, os, pathlib, signal, sys, time, zlib
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
@@ -14,8 +14,10 @@ if os.path.isdir(BUNDLED):
 
 import trio, ldn
 from pokeldn.host_support import open_output
-from pokeldn import pokemon as pokemon_service
+from pokeldn import console_trainer, pokemon as pokemon_service, for_receiver, trade_back
 from pokeldn.bdsp import COMM_ID, PASSPHRASE, PIA_PORT, pokemon, room, session_keys
+from pokeldn.bdsp.host import player_info
+from pokeldn.bdsp.session import answer_departure
 from pokeldn.ldn import (local_protocol as lp, mesh_protocol as mp, reliable5 as rl,
                         rtt_protocol as rtt, station_protocol as stp)
 from pokeldn.ldn.pia5 import (PiaHeader5, is_pia5, ciphertext, gcm_iv, ldn_nonce_crc,
@@ -25,7 +27,16 @@ from pokeldn.ldn.transport import board_radio, find_ap_phy
 
 UNRELIABLE_PROTOCOL = 0x68  # its payload is the game's live state
 from pokeldn.host_support import resolve_keys, needs_root
-from pokeldn.ldn import show_done
+from pokeldn import launcher
+from pokeldn.ldn import hold_after_trade_over, show_done
+from pokeldn.app import screen
+
+# The player has control about 29 s after the sealed trade; never leave inside the save and animation
+# (docs/bdsp_trade.md, The completed trade).
+TRADE_SETTLE = 30.0
+# Answered, a retail joiner's departure takes 0.2 s; unanswered, it retries for 5 s
+# (docs/bdsp_session.md, Leaving).
+LEAVE_RETRY, LEAVE_LIMIT = 0.3, 5.0
 
 
 def cleanup():
@@ -38,20 +49,8 @@ def cleanup():
 
 
 def make_socket(ifname):
-    from pokeldn.ldn import userspace_ip  # no kernel interface (ESP32 on macOS)
-    if (user := userspace_ip.udp_socket(ifname, PIA_PORT)) is not None:
-        user.setblocking(False)
-        return user
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    try:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, ifname.encode())
-    except PermissionError:
-        pass
-    s.bind(("", PIA_PORT))
-    s.setblocking(False)
-    return s
+    from pokeldn.ldn import userspace_ip  # no kernel interface on the ESP32
+    return userspace_ip.pia_socket(ifname, PIA_PORT)
 
 
 def wrap(keys, our_mac, src_var, dst_var, nonce8, payload, protocol, port=0,
@@ -63,6 +62,16 @@ def wrap(keys, our_mac, src_var, dst_var, nonce8, payload, protocol, port=0,
     ct, tag = encrypt_payload(keys.session_key, iv, body)
     return PiaHeader5(dst_var=dst_var, src_var=src_var, packet_id=packet_id, footer_size=0,
                       nonce8=nonce8, tag=tag[:8], encrypted=True).pack() + ct
+
+
+def show_their_trainer(body):
+    """-> the console's save, off its `TradeTranerData`, shown to the app (pokeldn.console_trainer); None unread."""
+    try:
+        fields = room.traner_trainer(body)
+    except ValueError:
+        return None
+    console_trainer.show("bdsp", fields, "session")
+    return fields
 
 
 async def send_acked(st, send_at, payload, *, tries=12, retry=0.4):
@@ -87,11 +96,15 @@ async def main_async(args):
     keys_file = ldn.load_keys(resolve_keys(args.keys))
     phy = find_ap_phy(log=print) if args.phy == "auto" else args.phy
     cleanup()
-    nets = await ldn.scan(keys_file, phyname=phy,
-                          channels=[int(c) for c in args.channels.split(",")],
-                          dwell_time=args.dwell)
     want = int(args.comm_id, 16) if args.comm_id else COMM_ID
-    net = next((n for n in nets if n.local_communication_id == want), None)
+    net = None
+    for _ in range(args.scans):
+        nets = await ldn.scan(keys_file, phyname=phy,
+                              channels=[int(c) for c in args.channels.split(",")],
+                              dwell_time=args.dwell)
+        net = next((n for n in nets if n.local_communication_id == want), None)
+        if net is not None:
+            break
     if net is None:
         print("[cx] target network not seen - is the console sitting in the room right now?")
         return 3
@@ -151,23 +164,36 @@ async def main_async(args):
               "reserve_accepted": False, "room_done": False, "their_traner": None,
               "requests_sent": 0, "requested_answers": {}, "rel_rx": rl.Reassembler(), "their_zone": None,
               "rel_repeats": 0,
-              "their_poke": None, "their_pokes": 0, "our_poke": None, "answered_with": set(), "trade_replies": 0, "check_oks": 0,
+              "their_poke": None, "their_raw": None, "their_pokes": 0, "our_pokes": [], "trades": 0, "answered_with": set(), "trade_replies": 0, "check_oks": 0,
               "their_ready_ok": None, "ready_oks_sent": 0, "their_security_state": None,
-              "our_security_state": 0, "our_next_seq": 0, "return_selects": 0}
+              "our_security_state": 0, "our_next_seq": 0, "return_selects": 0, "arriving": False,
+              "departure_answers": 0, "leaving": False, "hold_scope": None, "traded_at": None}
 
         # Build the offer before the radio is touched, so a bad template or nickname fails here.
-        if args.trade_template:
-            # No species edit: the species word alone leaves the template's gender, ability, moves
-            # and level, and the game crashes drawing such an offer. Offer a complete, legal PB8.
-            edits = {k: v for k, v in (("nickname", args.trade_nickname),
-                                       ("ot_name", args.trade_ot)) if v is not None}
-            st["our_poke"] = pokemon.build_from(
-                pathlib.Path(args.trade_template).read_bytes(), **edits)
+        # No species edit: the species word alone leaves the template's gender, ability, moves
+        # and level, and the game crashes drawing such an offer. Offer a complete, legal PB8.
+        edits = {k: v for k, v in (("nickname", args.trade_nickname),
+                                   ("ot_name", args.trade_ot)) if v is not None}
+        for n, path in enumerate(args.trade_template, start=1):
+            poke = pokemon.build_from(pathlib.Path(path).read_bytes(), **edits)
             if args.fresh_pid:
-                st["our_poke"] = pokemon.fresh(st["our_poke"])
-            offered = pokemon.read(st["our_poke"])
-            print(f"[cx] offering species {offered['species']}, {offered['nickname']!r}, "
+                poke = pokemon.fresh(poke)
+            st["our_pokes"].append(poke)
+            offered = pokemon.read(poke)
+            print(f"[cx] trade {n} offers species {offered['species']}, {offered['nickname']!r}, "
                   f"OT {offered['ot_name']!r}, IVs {offered['ivs']}, pid {offered['pid']:08x}")
+        owned = for_receiver.owns(args)         # made the console's save's own once it shows a Pokemon
+        heard = None
+        # --trade-back: every other round returns the console's last PB8 as it came (docs/architecture.md)
+        rounds = trade_back.Rounds(st["our_pokes"]) if args.trade_back else None
+
+        def our_offer():
+            if rounds:
+                return rounds.current()
+            return st["our_pokes"][min(st["trades"], len(st["our_pokes"]) - 1)]
+
+        if st["our_pokes"]:
+            screen.offer("bdsp", our_offer())
 
         # Read now, so a missing file fails before the console waits on us.
         answer_with = {}
@@ -229,7 +255,45 @@ async def main_async(args):
                             st["seq"] = us.sequence_id
                             print(f"[rx] t={now:6.2f} update session seq={us.sequence_id} "
                                   f"host_var={us.host_variable_id:#010x} "
-                                  f"host_constant={st['host_constant_seen']:#018x}")
+                                  f"host_constant={st['host_constant_seen']:#018x} "
+                                  f"migration state {us.host_migration_state}")
+                        if st["phase"] not in ("listen", "ack"):
+                            # A later session (a departing host's carries migration state 1) is
+                            # repeated for 10 s until acked (docs/bdsp_session.md, Leaving).
+                            sock.sendto(wrap(keys, our_mac, args.src_var, 0, next_nonce(),
+                                             lp.build_ack(us.sequence_id), lp.PROTOCOL),
+                                        (bcast, PIA_PORT))
+                            record(rec="tx_ack", t=now, seq=us.sequence_id)
+                    elif (m.protocol == lp.PROTOCOL and len(m.payload) > 1
+                          and m.payload[1] == lp.START_HOST_MIGRATION):
+                        record(rec="host_migration", t=now, payload=m.payload.hex())
+                        if args.leave_on_host_migration and not st["leaving"]:
+                            st["leaving"] = True
+                            print(f"\n[rx] t={now:6.2f} *** THE CONSOLE IS CLOSING ITS ROOM "
+                                  f"(start host migration) *** leaving the network")
+                            st["hold_scope"].cancel()
+                    elif m.protocol == mp.PROTOCOL and m.port == mp.PORT_RELIABLE:
+                        jr = (mp.parse_join_response(st["join_response"])
+                              if st["join_response"] else None)
+                        own = jr["our_index"] if jr else 1
+                        host_index = jr["host_index"] if jr else 0
+                        try:
+                            ack, answer = answer_departure(m.payload, own)
+                        except ValueError:
+                            ack = answer = None
+                        out = ([(ack, mp.PORT_RELIABLE)] if ack else []) \
+                            + [(answer, mp.PORT_UNRELIABLE)] * (2 if answer else 0)
+                        for payload, port in out:
+                            sock.sendto(wrap(keys, our_mac, args.src_var, st["dst_var"],
+                                             next_nonce(), payload, mp.PROTOCOL, port=port,
+                                             destination=1 << host_index, message_flags=0x01),
+                                        (st["dst_ip"], PIA_PORT))
+                        record(rec="mesh_reliable", t=now, payload=m.payload.hex(),
+                               answer=answer.hex() if answer else None)
+                        if answer and st["departure_answers"] == 0:
+                            print(f"\n[rx] t={now:6.2f} *** THE CONSOLE IS LEAVING *** "
+                                  f"{m.payload.hex()}, answered {answer.hex()}")
+                        st["departure_answers"] += bool(answer)
                     elif m.protocol == mp.PROTOCOL:
                         kind, name = mp.parse_message(m.payload)
                         st["replies"].append((now, st["phase"], m.payload.hex()))
@@ -306,12 +370,17 @@ async def main_async(args):
                             continue
                         body = (rl.parse_ack_payload(d["payload"]) if d["is_ack"]
                                 and len(d["payload"]) >= 2 else None)
-                        print(f"\n[rx] t={now:6.2f} *** RELIABLE seq {d['sequence_id']} "
-                              f"stream {d['stream_id']} pending {d['lowest_pending']} "
-                              f"[{'|'.join(d['flag_names'])}] {d['payload_size']} B ***")
-                        print(f"[rx]     {d['payload'].hex(' ')}\n")
+                        if args.print_packets:
+                            print(f"\n[rx] t={now:6.2f} *** RELIABLE seq {d['sequence_id']} "
+                                  f"stream {d['stream_id']} pending {d['lowest_pending']} "
+                                  f"[{'|'.join(d['flag_names'])}] {d['payload_size']} B ***")
+                        if args.print_packets:
+                            print(f"[rx]     {d['payload'].hex(' ')}\n")
                         if d["flags"] & rl.FLAG_APPLICATION_DATA:
                             st["rel_max_seq"] = max(st["rel_max_seq"], d["sequence_id"])
+                            # The id is shared: ours under one below the console's last is dropped in
+                            # silence (docs/bdsp_protocol.md, Sending messages the game acts on).
+                            st["our_next_seq"] = max(st["our_next_seq"], d["sequence_id"])
                             st["rel_streams"].add(d["stream_id"])
                             # A message may span packets: a 697-byte record need not arrive
                             # START|END in one.
@@ -488,8 +557,6 @@ async def main_async(args):
             if not st["rel_max_seq"]:
                 print("[cx] no reliable data to ack yet")
                 return
-            ack_id, streams = st["rel_max_seq"], sorted(st["rel_streams"]) or [0]
-
             # On a RESET byte 1 is a counter: `0x0159fa24` rejects it when equal to the value held
             # for us, `0x0159fa4c` when it is not exactly one more.
             def send(msg, label):
@@ -676,7 +743,8 @@ async def main_async(args):
                     deadline = trio.current_time() + args.join_wait
                     while st["state_requests"] == created and trio.current_time() < deadline:
                         await trio.sleep(0.05)
-                print(f"\n[tx]   --- now moving whatever is standing there, to the RIGHT")
+                if args.room_walk_steps:
+                    print(f"\n[tx]   --- now moving whatever is standing there, to the RIGHT")
                 for i in range(args.room_walk_steps):
                     # The console's own pace (docs/bdsp_protocol.md); a ninth of it renders as a
                     # stutter.
@@ -837,7 +905,7 @@ async def main_async(args):
             st["dst_ip"], st["dst_var"] = dst_ip, dst_var
             location = stp.station_location(our_ip, PIA_PORT, our_constant, args.src_var,
                                             our_service)
-            infos = [stp.player_info(args.name, language=args.language)]
+            infos = [player_info(args.name, args.language)]
 
             count = args.count
             if count is None:
@@ -1042,6 +1110,7 @@ async def main_async(args):
 
         async def _answer_the_trade(g, payload, now):
             """Answer the console's half of a trade, its trainer and then its Pokemon, with ours."""
+            nonlocal owned, heard
             if not args.trade_reply:
                 return
             if g["data_id"] == room.TRADE_POKE_CHECK_OK:
@@ -1054,21 +1123,17 @@ async def main_async(args):
                 reply = room.build_fields(room.TRADE_POKE_CHECK_OK, 1)
                 label = "our check-ok"
             elif g["data_id"] == room.RETURN_SELECT:
-                # The post-trade question repeats every second; answer the first. It ends the
-                # security phase: a repeater still sending SEND_READYOK(5) holds the next trade in
-                # the box window (docs/bdsp_trade.md).
-                if st["our_security_state"] or st["their_security_state"] is not None:
-                    print(f"[cx]   trade complete - security phase over, repeater quiet")
-                    show_done()
-                    record(rec="security_phase_end", t=now)
+                # A reset of the round: the console's back-out, or its answer to a stray 0x21
+                # (docs/bdsp_trade.md).
                 st["our_security_state"] = 0
                 st["their_security_state"] = None
+                st["arriving"] = False
                 st["return_selects"] += 1
                 if not args.answer_return_select or st["return_selects"] > 1:
                     if st["return_selects"] == 2:
                         print(f"[cx]   NetDataReturnSelectData again - answered once, not repeating")
                     return
-                print(f"\n[rx] t={now:6.2f} *** THE POST-TRADE QUESTION - "
+                print(f"\n[rx] t={now:6.2f} *** A ROUND RESET - "
                       f"NetDataReturnSelectData {payload.hex(' ')} ***")
                 record(rec="their_return_select", t=now, payload=payload.hex(),
                        fields=g.get("fields"))
@@ -1086,6 +1151,24 @@ async def main_async(args):
                     record(rec="security_state_declined", t=now)
                     return
                 st["our_security_state"] = room.mirror_trade_state(their)
+                # this answer lands in its WAIT_READYOK; it writes its save next (docs/bdsp_trade.md)
+                if their >= room.TRADE_STATE_SEND_READYOK and not st["arriving"]:
+                    st["arriving"] = True
+                    st["trades"] += 1
+                    st["traded_at"] = now
+                    print(f"[cx]   trade {st['trades']} complete - the console saves next, repeater quiet")
+                    if st["their_raw"] is not None:
+                        # Written once the trade completes; an offer can still be withdrawn.
+                        out = pokemon_service.trade_path(args.trade_save_poke, st["trades"])
+                        pathlib.Path(out).write_bytes(st["their_raw"])
+                        print(f"[cx]   saved their Pokemon -> {out}")
+                    show_done()
+                    record(rec="security_phase_end", t=now)
+                    screen.received("bdsp", st["their_raw"])
+                    if rounds:
+                        rounds.done(st["their_raw"])
+                    if st["our_pokes"]:
+                        screen.offer("bdsp", our_offer())
                 reply = room.build_trade_ready_ok(st["our_security_state"], is_trade_ok=1)
                 st["ready_oks_sent"] += 1
                 label = (f"our state {room.TRADE_STATE_NAMES.get(st['our_security_state'])} "
@@ -1105,6 +1188,7 @@ async def main_async(args):
                 label = "our ready-ok (THE CONSOLE SAVES AFTER THIS)"
             elif g["data_id"] == room.TRADE_TRANER:
                 st["their_traner"] = room.parse_trade_traner(payload[room.HEADER_SIZE:])
+                heard = show_their_trainer(payload[room.HEADER_SIZE:])
                 print(f"\n[rx] t={now:6.2f} *** THEIR TRAINER RECORD: {st['their_traner']} ***")
                 record(rec="their_traner", t=now, fields=st["their_traner"])
                 reply = room.build_trade_traner(args.trade_name, args.trade_tid, args.trade_sid)
@@ -1121,17 +1205,21 @@ async def main_async(args):
                       f"{theirs['nickname']!r}, OT {theirs['ot_name']!r}, "
                       f"IVs {theirs['ivs']} ***")
                 record(rec="their_poke", t=now, fields=theirs)
-                # One association carries many trades; each offer also goes to a numbered copy.
+                if st["arriving"]:                 # the next round's first Pokemon
+                    st["our_security_state"], st["their_security_state"] = 0, None
+                    st["arriving"] = False
                 st["their_pokes"] += 1
-                out = pathlib.Path(args.trade_save_poke)
-                numbered = out.with_name(f"{out.stem}_{st['their_pokes']}{out.suffix}")
-                out.write_bytes(payload[room.HEADER_SIZE:])
-                numbered.write_bytes(payload[room.HEADER_SIZE:])
-                print(f"[cx]   saved their Pokemon -> {out} and {numbered}")
-                if not st["our_poke"]:
+                st["their_raw"] = payload[room.HEADER_SIZE:]
+                pokemon_service.save_shown("bdsp", args.save_shown, st["their_raw"])
+                if not st["our_pokes"]:
                     print("[cx] no --trade-template, so nothing to offer back")
                     return
-                reply = room.build_trade_poke(st["our_poke"])
+                if owned:       # the session's trainer carries no gender: the Pokemon shown may (pokeldn.for_receiver)
+                    st["our_pokes"] = for_receiver.remake("bdsp", st["our_pokes"], owned, heard, pokemon.build_from,
+                                                      shown=st["their_raw"])
+                    owned = set()
+                    screen.offer("bdsp", our_offer())
+                reply = room.build_trade_poke(our_offer())
                 label = "our Pokemon"
             send_trade_message(reply, label, now)
 
@@ -1154,11 +1242,12 @@ async def main_async(args):
             record(rec="trade_reply", t=now, label=label, seq=seq, length=len(reply))
 
         async def repeat_the_security_state():
-            """Repeat our security state every second: a console leaves its wait state only on a
-            message arriving in it (`TradeParentStateModel$$StateProc`, docs/bdsp_trade.md)."""
+            """Repeat our security state every second until the console's SEND_READYOK: a CHILD
+            leaves it only on a message arriving in it (docs/bdsp_trade.md)."""
             while True:
                 await trio.sleep(args.security_repeat)
-                if st["their_security_state"] is None or not st["our_security_state"]:
+                if (not room.repeats_trade_state(st["their_security_state"])
+                        or not st["our_security_state"]):
                     continue
                 if st["their_ack_id"] < st["our_next_seq"]:
                     # Something we sent is still unacked; more would only fill the window.
@@ -1382,6 +1471,49 @@ async def main_async(args):
                               f"at seq {seq}")
                 await trio.sleep(args.match_wait_period)
 
+        def queue_done():
+            if rounds:
+                return rounds.finished
+            return bool(st["our_pokes"]) and st["trades"] >= len(st["our_pokes"])
+
+        async def leave_after_trade(scope):
+            while True:
+                await trio.sleep(0.1)
+                now = time.monotonic() - t0
+                if (st["traded_at"] is not None and now - st["traded_at"] >= TRADE_SETTLE
+                        and hold_after_trade_over(args.hold_after_trade, queue_done())):
+                    print(f"\n[cx] t={now:6.2f} {args.hold_after_trade:.0f}s after trade "
+                          f"{st['trades']}: leaving the room")
+                    scope.cancel()
+                    return
+
+        async def leave_the_mesh():
+            """Leave as a retail joiner does: `04 <own index>` on the mesh's reliable window until the
+            host's `08`, then station disconnection `03` until its `04` (docs/bdsp_session.md, Leaving)."""
+            jr = mp.parse_join_response(st["join_response"])
+            own, host_index = jr["our_index"], jr["host_index"]
+            leave = bytes([mp.LEAVE_REQUEST, own])
+            steps = ((rl.build_header(rl.FLAG_APPLICATION_DATA | rl.FLAG_MESSAGE_START
+                                      | rl.FLAG_MESSAGE_END | rl.FLAG_IS_INITIALIZED, 1, len(leave),
+                                      lowest_pending=1) + leave,
+                      mp.PROTOCOL, mp.PORT_RELIABLE, ("mesh", mp.LEAVE_RESPONSE)),
+                     (bytes([stp.DISCONNECTION_REQUEST]), stp.PROTOCOL, 0,
+                      (stp.DISCONNECTION_RESPONSE, None)))
+            st["reply"] = None
+            for payload, protocol, port, wanted in steps:
+                while st["reply"] != wanted:
+                    st["waiter"] = trio.Event()
+                    sock.sendto(wrap(keys, our_mac, args.src_var, st["dst_var"], next_nonce(), payload,
+                                     protocol, port=port, destination=1 << host_index,
+                                     message_flags=0x01), (st["dst_ip"], PIA_PORT))
+                    record(rec="tx_leave", t=time.monotonic() - t0, protocol=protocol,
+                           payload=payload.hex())
+                    with trio.move_on_after(LEAVE_RETRY):
+                        while st["reply"] != wanted:
+                            await st["waiter"].wait()
+                            st["waiter"] = trio.Event()
+            print(f"[cx] t={time.monotonic() - t0:6.2f} left the room: the host answered both departures")
+
         async def stop_on_signal(scope):
             with trio.open_signal_receiver(signal.SIGINT, signal.SIGTERM) as signals:
                 async for _ in signals:
@@ -1390,6 +1522,7 @@ async def main_async(args):
                     return
 
         with trio.move_on_after(args.hold) as hold_scope:
+            st["hold_scope"] = hold_scope
             async with trio.open_nursery() as nursery:
                 nursery.start_soon(stop_on_signal, hold_scope)
                 nursery.start_soon(receiver)
@@ -1406,6 +1539,16 @@ async def main_async(args):
                     nursery.start_soon(ug_join)
                 if args.complete_trade:
                     nursery.start_soon(repeat_the_security_state)
+                if args.hold_after_trade is not None:
+                    nursery.start_soon(leave_after_trade, hold_scope)
+
+        # --hold, a signal and --hold-after-trade all leave the same way; a closing host needs nothing.
+        if st["join_response"] is not None and not st["leaving"]:
+            with trio.move_on_after(LEAVE_LIMIT):
+                async with trio.open_nursery() as nursery:
+                    nursery.start_soon(receiver)
+                    await leave_the_mesh()
+                    nursery.cancel_scope.cancel()
 
         print(f"\n[cx] {st['updates']} update session(s), {len(st['replies'])} station-protocol "
               f"reply/replies")
@@ -1462,18 +1605,22 @@ async def main_async(args):
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--print-packets", action="store_true",
+                    help="print every packet in and out; the --capture file keeps them either way")
     ap.add_argument("--comm-id", default=None)
-    ap.add_argument("--keys", default="~/.switch/prod.keys")
-    ap.add_argument("--phy", default="auto")
-    ap.add_argument("--ifname", default="ldnclient")
+    launcher.add_radio_arguments(ap)
+    launcher.add_linux_arguments(ap)
     ap.add_argument("--channels", default="1,6,11")
+    ap.add_argument("--scans", type=int, default=12,
+                    help="scans for the console's room before giving up; it may not exist yet")
     ap.add_argument("--dwell", type=float, default=1.5,
                     help="seconds per channel in the scan; 0.8 missed a live network twice")
-    ap.add_argument("--name", default="PkCamp")
-    ap.add_argument("--language", type=int, default=1,
-                    help="the PlayerInfo language byte; 1, 8, 9 and 10 cap the greeting's name at 6 "
-                         "characters, any other positive value at 12 (docs/bdsp_protocol.md)")
+    ap.add_argument("--name", default="POKELDN")
+    ap.add_argument("--language", type=int, default=3,
+                    help="the PlayerInfo language byte, a MsgLangId (3 is French); 1, 8, 9 and 10 cap "
+                         "the greeting's name at 6 characters, others at 12 (docs/bdsp_protocol.md)")
     ap.add_argument("--hold", type=float, default=300.0)
+    launcher.add_hold_after_trade_argument(ap)
     ap.add_argument("--listen-first", type=float, default=5.0)
     ap.add_argument("--ack-seconds", type=float, default=6.0)
     ap.add_argument("--quiet-for", type=float, default=1.0)
@@ -1532,32 +1679,37 @@ def build_parser():
                          "PlayerSave. The Pokemon the player picked leaves their box and ours takes "
                          "its place. Needs --trade-reply. ASK THE USER FIRST")
     ap.add_argument("--security-repeat", type=float, default=1.0, metavar="S",
-                    help="seconds between repeats of our security-phase state. The console's "
-                         "WAIT_READYOK only ends when a message ARRIVES inside it, and it enters "
-                         "that state on its own countdown, so the answer has to keep coming")
+                    help="seconds between repeats of our security-phase state, until the console "
+                         "reports SEND_READYOK. A CHILD console's SEND_READYOK only ends when a "
+                         "message arrives inside it")
     ap.add_argument("--fresh-pid", action="store_true",
                     help="offer it under a new PID and encryption constant, shiny state kept, so a "
                          "save that took it before takes it again")
-    ap.add_argument("--trade-template", metavar="FILE",
+    ap.add_argument("--trade-template", metavar="FILE", action="append", default=[],
                     help="a PB8 to offer (328 or 344 bytes, encrypted or PKHeX's decrypted export), edited by --trade-nickname and --trade-ot. 328 "
                          "bytes hold much more than this project has identified, so what we send "
                          "is a real Pokemon with named fields changed rather than one invented "
-                         "from nothing")
+                         "from nothing. Repeatable, one per trade in order; the last is offered "
+                         "again after the list")
     ap.add_argument("--trade-nickname", metavar="TEXT", help="nickname for the offered Pokemon")
+    trade_back.add_arguments(ap)
+    for_receiver.add_owns_argument(ap)
     ap.add_argument("--answer-return-select", action="store_true",
-                    help="answer the NetDataReturnSelectData a completed trade ends on, ONCE. "
-                         "It is an announcement; the answer has no measured effect")
+                    help="answer the console's NetDataReturnSelectData, a round reset, ONCE; "
+                         "the answer has no measured effect")
     ap.add_argument("--return-select-value", type=int, default=0, metavar="N",
                     help="the byte to answer it with (default 0, what a console answers a {1} "
                          "with [0x1c27f48]; a {1} reads as our back-out and, past phase 2, shows "
                          "'the partner canceled the trade')")
     ap.add_argument("--trade-ot", metavar="TEXT", help="OT name for the offered Pokemon")
-    ap.add_argument("--trade-name", default="PkCamp", metavar="TEXT",
+    ap.add_argument("--trade-name", default="POKELDN", metavar="TEXT",
                     help="the name in OUR trainer record")
-    ap.add_argument("--trade-tid", type=int, default=44466, metavar="N")
-    ap.add_argument("--trade-sid", type=int, default=4080, metavar="N")
+    ap.add_argument("--trade-tid", type=int, default=41234, metavar="N")
+    ap.add_argument("--trade-sid", type=int, default=23117, metavar="N")
+    launcher.add_save_shown_argument(ap)
     ap.add_argument("--trade-save-poke", default="received.pb8", metavar="FILE",
-                    help="where to write the Pokemon the console offers")
+                    help="where to write the Pokemon the console traded, once the trade "
+                         "completes; trade N > 1 writes FILE-N")
     ap.add_argument("--join-offset-x", type=float, default=2.0, metavar="U",
                     help="where our character spawns relative to the console's own, on x. The "
                          "default +2.0 is one fixed side, and a player standing against the wall "
@@ -1664,6 +1816,11 @@ def build_parser():
                     help="how long one connection request waits for its answer")
     ap.add_argument("--rtt", action=argparse.BooleanOptionalAction, default=True,
                     help="answer the console's RTT requests (protocol 0x58) while we hold the seat")
+    ap.add_argument("--leave-on-host-migration", action=argparse.BooleanOptionalAction,
+                    default=True,
+                    help="leave the network when the console host starts host migration (Local "
+                         "Protocol 0x13), which its player leaving the room sends; a station that "
+                         "stays sees it repeated for 10 s before the console closes its network")
     ap.add_argument("--join-ack", action=argparse.BooleanOptionalAction, default=True,
                     help="ack the mesh join response, on the STATION protocol")
     ap.add_argument("--join-ack-seconds", type=float, default=8.0,
@@ -1691,20 +1848,21 @@ def build_parser():
                     help="only the broadcast pass, the framing the ack proved")
     ap.add_argument("--stop-on-reply", action="store_true", default=True)
     ap.add_argument("--no-stop-on-reply", dest="stop_on_reply", action="store_false")
-    ap.add_argument("--capture", default=None)
     return ap
 
 
 def main():
     ap = build_parser()
     args = ap.parse_args()
-    if args.trade_template:
-        fields = {k: v for k, v in (("nickname", args.trade_nickname), ("ot_name", args.trade_ot))
-                  if v is not None}
-        args.trade_template = pokemon_service.prepare_file("bdsp", args.trade_template,
-            fresh=args.fresh_pid, fields=fields)
-        args.trade_nickname = args.trade_ot = None
-        args.fresh_pid = False
+    trade_back.check(ap, args, "--trade-template", "--answer-with", "--ug-join")
+    if args.trade_back and not args.complete_trade:
+        ap.error("--trade-back needs --complete-trade: no trade completes without it")
+    fields = {k: v for k, v in (("nickname", args.trade_nickname), ("ot_name", args.trade_ot))
+              if v is not None}
+    args.trade_template = [pokemon_service.prepare_file("bdsp", path, fresh=args.fresh_pid, fields=fields)
+                           for path in args.trade_template]
+    args.trade_nickname = args.trade_ot = None
+    args.fresh_pid = False
     if needs_root():
         ap.error("must run as root")
     if args.complete_trade and not args.trade_reply:

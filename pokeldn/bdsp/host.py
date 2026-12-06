@@ -7,7 +7,7 @@ import zlib
 from dataclasses import dataclass, field
 
 from pokeldn.bdsp import room
-from pokeldn.bdsp.session import PIA_PORT, session_keys
+from pokeldn.bdsp.session import PIA_PORT, answer_departure, session_keys
 from pokeldn.ldn import local_protocol as lp
 from pokeldn.ldn import mesh_protocol as mp
 from pokeldn.ldn.pia5 import password_crc
@@ -19,6 +19,9 @@ from pokeldn.ldn.pia5 import (PiaHeader5, build_message, ciphertext, decrypt_pay
                               encrypt_payload, gcm_iv, is_pia5, ldn_nonce_crc, pad_payload,
                               parse_messages)
 from pokeldn.ldn import show_done
+from pokeldn import for_receiver
+from pokeldn.app import screen
+from pokeldn import trainer_language
 
 SCENE_UNION_ROOM = 0x1100
 SCENE_UNION_ROOM_PASSWORD = 0x1400    # the room entered "avec un mot de passe"
@@ -49,6 +52,7 @@ UPDATE_MESH_PERIOD = 1.0
 RTT_PERIOD = 0.4
 RELIABLE_RETRY = 0.2
 STATE_PERIOD = 1.0
+CLOSE_RETRY = 0.3                 # a retail host's resend (docs/bdsp_session.md, Leaving)
 
 
 def build_advertise_data(network_id, session_param, application_data=b"\0", password=""):
@@ -82,7 +86,9 @@ def host_location(ip, constant_id, variable_id, service_variable_id):
 
 
 def player_info(name, language=3):
-    """One PlayerInfo as a retail host fills it: the name in UTF-8, no account, the language."""
+    """One PlayerInfo as a retail host fills it: the name in UTF-8, no account, the language (one that
+    draws the name)."""
+    language = trainer_language.for_name(name, language)
     out = (bytes([1]) + name.encode("utf-8")[:80].ljust(80, b"\0")
            + bytes([0]) + bytes(40) + bytes([language & 0xFF]) + bytes(64) + bytes(8))
     assert len(out) == PLAYER_INFO_SIZE
@@ -166,6 +172,7 @@ class Joiner:
     join_ack: int = None
     next_join_response: float = 0.0
     join_acked: bool = False
+    leaving: bool = False
     # reliable, their direction
     rx_seqs: set = field(default_factory=set)
     rx_base: int = None
@@ -180,7 +187,7 @@ class HostSession:
     """A BDSP room hosted for one console. `receive` and `tick` return [(packet, ip)]; `on_game`
     returns game messages to send back reliably."""
 
-    def __init__(self, keys, adv, our_ip, our_mac, variable_id, name="PkCamp", language=3,
+    def __init__(self, keys, adv, our_ip, our_mac, variable_id, name="POKELDN", language=3,
                  join=None, on_game=None, on_tick=None, record=None, nonce_start=0):
         self.keys, self.adv = keys, adv
         self.our_ip, self.our_mac = our_ip, bytes(our_mac)
@@ -206,9 +213,13 @@ class HostSession:
         self.joiner = None
         self.out = []
         self.counters = {"rx": 0, "rx_bad": 0, "tx": 0, "game_rx": 0, "game_tx": 0,
-                         "rtt_answers": 0, "clock_answers": 0, "state_requests": 0}
+                         "rtt_answers": 0, "clock_answers": 0, "state_requests": 0,
+                         "leave_requests": 0, "disconnection_requests": 0}
         # the mesh clock a host hands out, in ms; any monotonic value
         self.clock_origin_ms = 1_000_000
+        self.closing = None
+        self.closed = False
+        self.next_close = 0.0
 
     def _nonce8(self):
         self.nonce = (self.nonce + 1) & ((1 << 64) - 1)
@@ -239,6 +250,21 @@ class HostSession:
             self.record(rec="left", t=now, ip=self.joiner.ip)
         self.joiner = None
         self.session_seq += 1
+
+    def close(self, now):
+        """Leave the room as a retail host does: MIGRATION_START `44 <host> <joiner>` on the mesh's
+        reliable window until the console's `48 <joiner>`; `closed` then, or at once with no console in
+        the mesh (docs/bdsp_session.md, Leaving)."""
+        j = self.joiner
+        if self.closing is not None:
+            return self._drain()
+        self.closing = now
+        self.record(rec="close", t=now)
+        if j is None or not j.join_acked or j.leaving:
+            self.closed = True
+            return self._drain()
+        self.next_close = now
+        return self.tick(now)
 
     def update_session(self):
         nodes = [(self.our_ip, PIA_PORT, 0)]
@@ -320,10 +346,23 @@ class HostSession:
                 j.join_acked = True
                 self.record(rec="join_acked", t=now)
                 self._start_game(j, now)
+        elif kind == stp.DISCONNECTION_REQUEST:
+            # One byte back [0x0154ea60]; unanswered, a leaving console repeats it every 0.5 s
+            # until it deauthenticates (docs/bdsp_session.md, Leaving).
+            self.counters["disconnection_requests"] += 1
+            self.record(rec="disconnection_request", t=now)
+            self._send([(bytes([stp.DISCONNECTION_RESPONSE]), stp.PROTOCOL, 0, 0x01,
+                         1 << JOINER_INDEX)], 0, j.ip)
 
     def _mesh(self, j, m, now):
+        if m.port == mp.PORT_RELIABLE:
+            self._mesh_reliable(j, m, now)
+            return
         kind = m.payload[0] if m.payload else None
-        if kind == mp.JOIN_REQUEST:
+        if kind == mp.MIGRATION_RESPONSE and self.closing is not None:
+            self.closed = True
+            self.record(rec="migration_response", t=now, payload=m.payload.hex())
+        elif kind == mp.JOIN_REQUEST:
             ack = mp.read_ack_id(m.payload)
             msgs = [(stp.build_ack(ack), stp.PROTOCOL, 0, 0x01, 0)]
             if j.join_response is None and j.location is not None:
@@ -339,6 +378,27 @@ class HostSession:
             self._send(msgs, 0, self.broadcast)
         else:
             self.record(rec="mesh_rx", t=now, kind=kind, payload=m.payload.hex())
+
+    def _mesh_reliable(self, j, m, now):
+        """The mesh's reliable window, port 1, where a console leaving the room sends its leave
+        request (docs/bdsp_session.md, Leaving)."""
+        try:
+            ack, answer = answer_departure(m.payload, HOST_INDEX)
+        except ValueError:
+            ack = answer = None
+        if ack is not None:
+            self._send([(ack, mp.PROTOCOL, mp.PORT_RELIABLE, rl.MESSAGE_FLAGS, 1 << JOINER_INDEX)],
+                       j.variable_id or 0, j.ip)
+        if answer is None or answer[0] != mp.LEAVE_RESPONSE:
+            self.record(rec="mesh_rx", t=now, port=m.port, payload=m.payload.hex())
+            return
+        if not j.leaving:
+            j.leaving = True
+            self.counters["leave_requests"] += 1
+            self.record(rec="leave_request", t=now, payload=m.payload.hex())
+        for _ in range(2):
+            self._send([(answer, mp.PROTOCOL, mp.PORT_UNRELIABLE, 0x01, 1 << JOINER_INDEX)], 0,
+                       j.ip)
 
     def _rtt(self, j, m, now):
         reply = rtt.response_for(m.payload)
@@ -461,7 +521,14 @@ class HostSession:
         if j.join_ack is not None and j.join_response is not None and now >= j.next_join_response:
             self._send([(j.join_response, mp.PROTOCOL, 0, 0x01, 0)], 0, self.broadcast)
             j.next_join_response = now + STATION_RETRY
-        if j.join_acked:
+        if self.closing is not None and not self.closed and j.join_acked and now >= self.next_close:
+            start = bytes([mp.MIGRATION_START, HOST_INDEX, JOINER_INDEX])
+            msg = rl.build_header(rl.FLAG_APPLICATION_DATA | rl.FLAG_MESSAGE_START | rl.FLAG_MESSAGE_END
+                                  | rl.FLAG_IS_INITIALIZED, 1, len(start), lowest_pending=1) + start
+            self._send([(msg, mp.PROTOCOL, mp.PORT_RELIABLE, rl.MESSAGE_FLAGS, 1 << JOINER_INDEX)],
+                       j.variable_id or 0, j.ip)
+            self.next_close = now + CLOSE_RETRY
+        if j.join_acked and not j.leaving:
             if now >= self.next_mesh:
                 self._send([(build_update_mesh(self.mesh_entries(), self.mesh_counter),
                              mp.PROTOCOL, 0, 0x01, ALL_STATIONS)], DST_VAR_ALL, j.ip)
@@ -489,17 +556,24 @@ class HostSession:
 
 class TradePartner:
     """The game side of a trading room member, as a retail partner answers (docs/bdsp_trade.md).
-    `complete` gates the answer to the ready-ok, after which the console writes its save."""
+    `complete` gates the answer to the ready-ok, after which the console writes its save. `offer`
+    is one PB8 or a list, one per trade; the last is offered again once the list runs out."""
 
-    def __init__(self, offer, trainer_name="PkCamp", trainer_id=41234, secret_id=23117,
-                 complete=False, approach_delay=2.0, security_repeat=1.0, state=room.STATE_NONE,
-                 recruiting=0, save_theirs=None, record=None):
-        self.offer = offer
+    def __init__(self, offer, trainer_name="POKELDN", trainer_id=41234, secret_id=23117,
+                 complete=False, approach_delay=0.0, security_repeat=1.0, state=room.STATE_NONE,
+                 recruiting=0, save_theirs=None, shown=None, record=None, remote=None):
+        self.offers = [offer] if isinstance(offer, (bytes, bytearray)) else list(offer)
+        # Online (pokeldn.online): the partner's console's 0x13 answers this console's, and our
+        # ready-ok, after which the console saves, waits for both consoles' (docs/online.md).
+        self.remote = remote
+        self.want_offer = self.want_ready = False
+        self.sent = None                   # the partner record our 0x13 carried this round
         self.trainer = room.build_trade_traner(trainer_name, trainer_id, secret_id)
         self.complete = complete
         self.approach_delay, self.security_repeat = approach_delay, security_repeat
         self.state, self.recruiting = state, recruiting
-        self.save_theirs = save_theirs or (lambda n, raw: None)
+        self.save_theirs = save_theirs or (lambda n, raw: None)   # (trade n, record) once n completes
+        self.shown = shown or (lambda raw: None)                  # each record as it arrives
         self.record = record or (lambda **kw: None)
         self.their_state = None
         self.approach_at = None
@@ -508,7 +582,17 @@ class TradePartner:
         self.their_security = None
         self.next_security = 0.0
         self.their_pokes = 0
+        self.their_poke = None             # the record the console last offered, what a trade delivers
         self.trades = 0
+        self.arriving = False              # sealed: the console is saving and animating this trade
+        if self.offer:
+            screen.offer("bdsp", self.offer)
+
+    @property
+    def offer(self):
+        if self.remote is not None:
+            return self.sent
+        return self.offers[min(self.trades, len(self.offers) - 1)]
 
     def game(self, joiner, g, payload, now):
         data_id, fields = g["data_id"], g.get("fields") or {}
@@ -537,11 +621,22 @@ class TradePartner:
             return []
         if data_id == room.TRADE_TRANER:
             self.record(rec="their_trainer", t=now, fields=room.parse_trade_traner(body))
+            # The console's save, for a gift made for it (pokeldn.for_receiver).
+            for_receiver.hear(self.remote, room.traner_trainer, body, game="bdsp")
             return [self.trainer]
         if data_id == room.TRADE_POKE:
+            if self.arriving:                  # the next round's first Pokemon
+                self.our_security, self.their_security, self.arriving = 0, None, False
             self.their_pokes += 1
-            self.save_theirs(self.their_pokes, body)
+            self.shown(body)
+            self.their_poke = body
             self.record(rec="their_poke", t=now, n=self.their_pokes)
+            if self.remote is not None:
+                if self.their_security is not None and self.sent is not None:
+                    return [room.build_trade_poke(self.sent)]   # the security phase's copy
+                self.remote.offer(body)
+                self.want_offer, self.want_ready, self.sent = True, False, None
+                return []
             return [room.build_trade_poke(self.offer)]
         if data_id == room.TRADE_POKE_CHECK_OK:
             self.record(rec="their_check_ok", t=now)
@@ -553,31 +648,62 @@ class TradePartner:
                 return []
             self.our_security = room.mirror_trade_state(self.their_security)
             self.next_security = now + self.security_repeat
+            # this answer lands in its WAIT_READYOK; it writes its save next (docs/bdsp_trade.md)
+            if self.their_security >= room.TRADE_STATE_SEND_READYOK and not self.arriving:
+                self.arriving = True
+                self.trades += 1
+                # Written once the trade completes; an offer can still be withdrawn.
+                self.save_theirs(self.trades, self.their_poke)
+                if self.remote is not None:
+                    self.remote.done()
+                self.record(rec="trade_complete", t=now, trades=self.trades)
+                show_done()
+                screen.received("bdsp", self.their_poke)
+                if self.offer:
+                    screen.offer("bdsp", self.offer)
             return [room.build_trade_ready_ok(self.our_security, is_trade_ok=1)]
         if data_id == room.TRADE_READY_OK:
             self.record(rec="their_ready_ok", t=now, fields=fields, answered=self.complete)
+            if self.remote is not None and self.complete:
+                self.want_ready = True
+                self.remote.accept()
+                return []
             return [room.build_trade_ready_ok()] if self.complete else []
         if data_id == room.RETURN_SELECT:
-            if self.our_security or self.their_security is not None:
-                self.trades += 1
-                self.record(rec="trade_complete", t=now, trades=self.trades)
-                show_done()
-            self.our_security, self.their_security = 0, None
+            # a reset of the round: the console's back-out, or its answer to a stray 0x21
+            self.record(rec="their_return_select", t=now, fields=fields)
+            self.our_security, self.their_security, self.arriving = 0, None, False
+            if self.remote is not None and fields.get("isReturnSelect"):
+                self.want_offer = self.want_ready = False
+                self.remote.withdraw()
             return []
         return []
 
     def tick(self, joiner, now):
         out = []
+        if self.remote is not None and self.their_security is None and not self.arriving:
+            theirs = self.remote.theirs()
+            if self.sent is not None and theirs.offer != self.sent and not self.want_offer:
+                # 0x45 {1}: "the other player chose to cancel"; the console picks again
+                # (docs/bdsp_trade.md, Leaving the box).
+                self.sent, self.want_ready = None, False
+                out.append(room.build_fields(room.RETURN_SELECT, 1))
+            if self.want_offer and theirs.offer is not None:
+                self.want_offer, self.sent = False, theirs.offer
+                out.append(room.build_trade_poke(self.sent))
+                screen.offer("bdsp", self.sent)
+            if self.want_ready and theirs.accepted and self.sent is not None and theirs.offer == self.sent:
+                self.want_ready = False
+                out.append(room.build_trade_ready_ok())
         if (self.approach_at is not None and not self.approached and now >= self.approach_at
                 and joiner.join_acked):
             self.approached = True
             self.approach_at = None
             self.record(rec="approach", t=now)
             out.append(room.build_talk_reserve())
-        # a state is re-said once a second: WAIT_READYOK and a CHILD's SEND_READYOK only end on a
-        # message arriving inside them, and the repeat stops at the return to the select window
-        if (self.our_security and self.their_security is not None and now >= self.next_security
-                and not joiner.tx_pending):
+        # a CHILD's SEND_READYOK ends only on a message arriving inside it (docs/bdsp_trade.md)
+        if (self.our_security and room.repeats_trade_state(self.their_security)
+                and now >= self.next_security and not joiner.tx_pending):
             self.next_security = now + self.security_repeat
             out.append(room.build_trade_ready_ok(self.our_security, is_trade_ok=1))
         return out

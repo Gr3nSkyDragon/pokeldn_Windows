@@ -3,7 +3,6 @@
 transport code involved). A waiting FRLG trade console is the RFU parent = LDN host, so it shows up here."""
 import argparse
 import os
-import subprocess
 import sys
 
 
@@ -15,22 +14,12 @@ if os.path.isdir(BUNDLED_LDN):
 
 import trio
 
-import ldn
-from pokeldn.ldn.transport import board_radio, find_ap_phy, list_phys
-from pokeldn.host_support import resolve_keys
-
-STALE_VIFS = ["ldn", "ldn-mon", "ldn-tap"]
+from pokeldn.ldn import api as ldn
+from pokeldn.ldn.transport import find_ap_phy, list_phys, cleanup_stale_vifs as _cleanup_stale
+from pokeldn.host_support import resolve_keys, needs_root
 
 ACCEPT = {ldn.ACCEPT_ALL: "ALL", ldn.ACCEPT_NONE: "NONE",
           ldn.ACCEPT_BLACKLIST: "BLACKLIST", ldn.ACCEPT_WHITELIST: "WHITELIST"}
-
-
-def _cleanup_stale():
-    if board_radio():
-        return                    # the ESP32 board has no kernel interfaces to remove
-    for name in STALE_VIFS:
-        subprocess.run(["iw", "dev", name, "del"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def main():
@@ -42,7 +31,7 @@ def main():
     ap.add_argument("--dwell", type=float, default=1.5, help="seconds per channel")
     args = ap.parse_args()
 
-    if os.geteuid() != 0 and not board_radio():
+    if needs_root():
         ap.error("must run as root (monitor mode needs the raw radio); re-run with sudo -E")
 
     phy = find_ap_phy(log=print) if args.phy == "auto" else args.phy

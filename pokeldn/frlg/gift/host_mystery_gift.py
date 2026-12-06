@@ -5,6 +5,7 @@ The console ignores SEND_BLOCK_INIT unless its slot is RECV_STATE_READY
 from collections import Counter, deque
 from dataclasses import dataclass
 
+from pokeldn import console_trainer
 from pokeldn.frlg.gift import mg_link, mystery_gift
 from pokeldn.frlg.link import linkplayer, trade
 from pokeldn.gba import block, rfu
@@ -20,6 +21,11 @@ MG_DONE = "MG_DONE"
 
 HOST_NAME_PAD = linkplayer.HOST_NAME_PAD
 
+# A message's header block: SEND_BLOCK_INIT echoed and one fragment.
+HEADER_FRAMES = 3
+# Its next block after a message that kept the console busy: the console takes that block only once
+# it has read the header, and a late console loses it and fails the CRC [docs/rse_switch_build.md].
+HEADER_GAP_FRAMES = 24
 # The console's own RFU timeout fires a few seconds after it goes quiet; report twice before.
 STATUS_REPORT_FRAMES = 120
 
@@ -61,12 +67,14 @@ def server_keywords(distribution):
         "questionnaire": distribution.questionnaire,
         "denied_message": distribution.denied_message,
         "buffer_code": distribution.buffer_code,
+        "buffer_lead": distribution.buffer_lead,
         "buffer_expect": distribution.buffer_expect,
         "buffer_dump_size": distribution.buffer_dump_size,
         "buffer_dump_blocks": distribution.buffer_dump_blocks,
         "buffer_dump_address": distribution.buffer_dump_address,
         "buffer_dump_addresses": distribution.buffer_dump_addresses,
         "buffer_decode": distribution.buffer_decode,
+        "game": distribution.game,
         "buffer_reference": distribution.buffer_reference,
     }
 
@@ -74,30 +82,33 @@ def server_keywords(distribution):
 class HostMysteryGiftEngine:
     def __init__(self, card=None, ram_script=None, *, distribution=None,
                  link_player=None, trust_pia=True, timing=None, expect_console=None,
-                 per_build=None, log=lambda *a: None):
+                 per_build=None, server=None, log=lambda *a: None):
         """`per_build` is {game code: distribution, or why none could be built}: the server
-        sends the one the console's game code names [mg_server._select_build]."""
+        sends the one the console's game code names [mg_server._select_build]. `server` replaces
+        the Mystery Gift server with another that keeps its contract [save_transfer.py]."""
         self.lp = link_player or linkplayer.LinkPlayer(
             name="EMU", version=linkplayer.VERSION_FIRE_RED)
         self.trust_pia = trust_pia
         self.timing = timing if timing is not None else DEFAULT_MYSTERY_GIFT_TIMING
         self.log = log
         self.info = getattr(log, "info", log)
-        if distribution is not None:
-            if card is not None or ram_script is not None:
-                raise ValueError("pass either distribution or card/ram_script")
-            server_extras = server_keywords(distribution)
-            card, ram_script = server_extras.pop("card"), server_extras.pop("ram_script")
-        else:
-            if card is None or ram_script is None:
-                raise ValueError("card and ram_script are required")
-            server_extras = {}
-        if per_build is not None:
-            server_extras["per_build"] = {
-                code: chosen if isinstance(chosen, str) else server_keywords(chosen)
-                for code, chosen in per_build.items()}
-        self.server = MysteryGiftServer(
-            card, ram_script, log=log, expect_console=expect_console, **server_extras)
+        self.server = server
+        if server is None:
+            if distribution is not None:
+                if card is not None or ram_script is not None:
+                    raise ValueError("pass either distribution or card/ram_script")
+                server_extras = server_keywords(distribution)
+                card, ram_script = server_extras.pop("card"), server_extras.pop("ram_script")
+            else:
+                if card is None or ram_script is None:
+                    raise ValueError("card and ram_script are required")
+                server_extras = {}
+            if per_build is not None:
+                server_extras["per_build"] = {
+                    code: chosen if isinstance(chosen, str) else server_keywords(chosen)
+                    for code, chosen in per_build.items()}
+            self.server = MysteryGiftServer(
+                card, ram_script, log=log, expect_console=expect_console, **server_extras)
 
         self.state = MG_LINK_PLAYER
         self.state_history = [self.state]
@@ -113,6 +124,8 @@ class HostMysteryGiftEngine:
         self._blocks = deque()
         self._sender = None
         self._gap = 0
+        self._gap_frame = 0
+        self._header_gap = 0
         self._expected = None
         self._link_player_seen = False
         self._standby_seen = False
@@ -126,6 +139,7 @@ class HostMysteryGiftEngine:
         self._receiver = mg_link.MysteryGiftLinkReceiver()
         self._recv_blocks = deque()
         self._message_label = None
+        self._after = 0
 
         self._link_player_block = linkplayer.build_block(
             self.lp, name_pad=HOST_NAME_PAD).ljust(200, b"\x00")
@@ -221,7 +235,12 @@ class HostMysteryGiftEngine:
                 self._finish_gift(action[1])
                 return
 
-    def _queue_message(self, ident, payload, size):
+    def _queue_message(self, ident, payload, size, after=0):
+        """`after`: frames the console stays busy with this message once its last block is out. The
+        next message's first block may land meanwhile; its second must not, so the host waits until
+        that one would arrive after the console is free."""
+        self._header_gap = HEADER_GAP_FRAMES if self._after else 0
+        self._after = after
         blocks = mg_link.build_message(ident, payload, size)
         self._message_label = f"ident{ident}"
         for index, data in enumerate(blocks):
@@ -236,11 +255,11 @@ class HostMysteryGiftEngine:
                 payload = self._receiver.feed_block(block)
             except mg_link.MysteryGiftLinkError as exc:
                 # A console retransmit of the previous message surfaces as a stale header; drop it
-                # and re-arm the same ident.
+                # and expect the same ident again.
                 want = self._receiver.expected_ident
                 self.trace.append(("recv_resync", want, str(exc)))
                 self.info(f"[mg] ignoring a stale/duplicate child block while awaiting ident "
-                          f"{want} ({exc}); re-arming.")
+                          f"{want} ({exc}); expecting it again.")
                 self._receiver.expect(want)
                 continue
             if payload is None:
@@ -336,6 +355,7 @@ class HostMysteryGiftEngine:
                 self._reject_link_player("invalid GameFreak magic", data)
                 return
             self.child_link_player = parsed
+            console_trainer.from_link_player("frlg", parsed)
             self._expected = None
             self._link_player_seen = True
             self._link_phase = "send_host_block"
@@ -411,7 +431,10 @@ class HostMysteryGiftEngine:
             return self._words.popleft()
 
         if self._gap > 0:
-            self._gap -= 1
+            # Console frames, not ticks: a console that stalls runs no decoder and consumes no block.
+            if self._gap_frame != self._child_frames:
+                self._gap_frame = self._child_frames
+                self._gap -= 1
             return [0] * 7
 
         if self._sender is None and self._blocks:
@@ -440,7 +463,11 @@ class HostMysteryGiftEngine:
                         self._complete_link_player_barrier(
                             self._pending_standby_count)
                 self._sender = None
-                self._gap = self.timing.inter_block_gap_frames
+                self._gap = max(self.timing.inter_block_gap_frames, self._header_gap)
+                self._header_gap = 0
+                if not self._blocks:
+                    # The next first block takes about HEADER_FRAMES, then the usual gap.
+                    self._gap = max(self._gap, self._after - self._gap - HEADER_FRAMES)
                 if not self._blocks and self.state == MG_GIFT:
                     self.server.on_sent()
                     self._pump_server()

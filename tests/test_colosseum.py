@@ -21,12 +21,8 @@ SESSION_ID = b"\x7b\xf1"
 
 
 def _mon():
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                        "scratchpad", "TREECKO.pk3")
-    if not os.path.exists(path):
-        pytest.skip("scratchpad/TREECKO.pk3 is not in this checkout")
-    from pokeldn.frlg.save import mon as monmod
-    return monmod.Mon.from_file(path)
+    from tests.frlg_party import treecko
+    return treecko()
 
 
 def _search_word(app_data):
@@ -119,11 +115,11 @@ def test_the_whole_entry_runs_block_for_block():
     h._begin_seated_activity()
 
     theirs = DEFAULT_TRAINER.to_link_player()
-    theirs.trainer_id = 0xE5BBDF65
+    theirs.trainer_id = 0x0AE73039
     h._after_child_block(cable_club.COUNT_LOCAL, cable_club.local_link_player_block(theirs))
     assert _sent(h) == [cable_club.local_link_player_block(h.lp, name_pad=0xFF)]
     assert h._expected == "battle_header"
-    assert h.child_link_player.trainer_id == 0xE5BBDF65
+    assert h.child_link_player.trainer_id == 0x0AE73039
 
     h._blocks.clear()
     h._after_child_block(ub.COUNT_HEADER, ub.battler_header(ub.VERSION_FIRERED))
@@ -266,11 +262,18 @@ def test_the_engine_plays_the_colosseum_route_at_the_seat():
     assert len(h._held_plan) == sum(held for _key, held in ENTRY_LEFT_CHAIR_ROUTE)
 
 
-def test_the_console_leaving_the_colosseum_is_answered_with_our_own_exit_key():
+@pytest.mark.parametrize("colosseum,state", [
+    (True, "H_UROOM_BATTLE_LINK"),
+    # A retail FireRed walked out of the Trade Center before sitting down: key 0x17 while the host
+    # walked to its chair, then "Please wait" until the host left too.
+    (False, "H_ENTRY_SEAT"),
+])
+def test_the_console_leaving_the_room_is_answered_with_our_own_exit_key(colosseum, state):
     """The door script waits for PLAYER_LINK_STATE_EXITING_ROOM from every player [overworld.c:2977]."""
-    from pokeldn.frlg.link.host_trade import H_EXIT, H_UROOM_BATTLE_LINK, LINK_KEY_EXIT_ROOM
-    h = _engine()
-    h._set_state(H_UROOM_BATTLE_LINK)
+    from pokeldn.frlg.link import host_trade
+    from pokeldn.frlg.link.host_trade import H_EXIT, LINK_KEY_EXIT_ROOM
+    h = _engine(colosseum=colosseum)
+    h._set_state(getattr(host_trade, state))
     h._child_send_held_keys({"keycode": LINK_KEY_EXIT_ROOM})
     assert h.state == H_EXIT
     assert h._held_label == "EXIT_ROOM_KEY"

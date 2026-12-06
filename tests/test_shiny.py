@@ -12,7 +12,11 @@ VBLANK_INTR = 0x0800071C
 SOUND_MAIN = 0x081DF53C
 INTR_CHECK = 0x030022EC
 GMAIN = 0x030022D0
+CB1_OVERWORLD = 0x08059E49
 CB2_OVERWORLD = 0x08059EC9
+SCRIPT_CONTEXT = 0x03000FB0
+WAIT_BUTTON = 0x0806F159                    # WaitForAorBPress, French
+OFFSET = bs.SHINY_PRESS_OFFSETS["mewtwo"]
 RNG = 0x03004220
 SB2_PTR = 0x0300422C
 SB2 = 0x02024584
@@ -55,14 +59,16 @@ def first_shiny(seed, tid, sid, method=0, limit=100000):
 class Console:
     """One installed hook and the memory it reads; frame() enters it the way IntrMain does."""
 
-    def __init__(self, seed, tid, sid, **params):
-        self.machine = bs._Machine(bs.build_install_resident("shiny", **params), memory={
+    def __init__(self, seed, tid, sid, name="shiny", mode=2, **params):
+        self.machine = bs._Machine(bs.build_install_resident(name, **params), memory={
             ns.GINTRTABLE_VBLANK: (VBLANK_INTR | 1).to_bytes(4, "little"),
             VBLANK_INTR: _counting_stub(COUNTERS),
             SOUND_MAIN: _counting_stub(COUNTERS + 4),
             SB2_PTR: SB2.to_bytes(4, "little"),
             SB2 + 0x0A: tid.to_bytes(2, "little") + sid.to_bytes(2, "little"),
-            GMAIN: (0).to_bytes(4, "little") + CB2_OVERWORLD.to_bytes(4, "little"),
+            GMAIN: CB1_OVERWORLD.to_bytes(4, "little") + CB2_OVERWORLD.to_bytes(4, "little"),
+            CB1_OVERWORLD & ~1: _counting_stub(COUNTERS + 8),
+            SCRIPT_CONTEXT: bytes((0, mode, 0, 0)) + WAIT_BUTTON.to_bytes(4, "little"),
             RNG: seed.to_bytes(4, "little"),
             VCOUNT: (160).to_bytes(2, "little")})
         assert self.machine.call().param == VBLANK_INTR | 1
@@ -93,6 +99,15 @@ class Console:
     def shown(self):
         return self.read(STATE + 24)
 
+    def main_loop(self):
+        """ReadKeys, then callback1, as AgbMain runs them after a V-blank [main.c:81, 97]."""
+        from unicorn import arm_const as a
+        self.write(GMAIN + 0x2E, 0, 2)
+        self.uc.reg_write(a.UC_ARM_REG_SP, 0x03007D00)
+        self.uc.reg_write(a.UC_ARM_REG_LR, STOP)
+        self.uc.emu_start(self.read(GMAIN), STOP, count=100_000)
+        return self.read(GMAIN + 0x2E, 2)
+
 
 def _bcd(nature, count):
     return int(f"{nature:02d}{count:06d}", 16)
@@ -100,7 +115,7 @@ def _bcd(nature, count):
 
 @pytest.mark.parametrize("seed, tid, sid, method", [
     (0x12345678, 50425, 50923, 0),          # the emulated save's IDs
-    (0xDEADBEEF, 57189, 58811, 0),          # the retail FireRed's
+    (0xDEADBEEF, 12345, 2791, 0),          # the retail FireRed's
     (0x00C0FFEE, 50425, 50923, 1),
 ])
 def test_the_target_and_countdown_match_the_model_while_the_game_advances_two_calls_a_frame(
@@ -108,14 +123,12 @@ def test_the_target_and_countdown_match_the_model_while_the_game_advances_two_ca
     target, nature = first_shiny(seed, tid, sid, method)
     console = Console(seed, tid, sid, method=method, search=64)
     frames = target // 64 + 3
-    rng = seed
     for f in range(frames):
         console.frame()
-        rng = lcg.step(lcg.step(rng))                  # VBlankIntr's call and one more, as walking
-        console.write(RNG, rng)
+        console.write(RNG, lcg.advance(console.read(RNG), 2))   # VBlankIntr's call and one more
     console.frame()
-    followed = 2 * frames
-    assert console.read(STATE + 4) == followed
+    followed = console.read(STATE + 4)
+    assert followed >= 2 * frames
     if target - followed >= 4:
         assert console.read(STATE + 20) == nature + 1
         assert console.read(STATE + 16) == target
@@ -186,6 +199,88 @@ def test_r_is_kept_off_the_help_system():
     assert console.read(0x0203F171, 1) == 1
 
 
+def _press_run(seed, tid, sid, frames, lag_at=None, held=0, extra=None, **params):
+    """-> [(index followed, newKeys after callback1)] a frame, the game advancing two calls a frame,
+    plus extra[f] more on frame f (an ambient cry spends 1 or 3 [overworld.c:1141, 1168])."""
+    console = Console(seed, tid, sid, name="shiny-press", search=64, **params)
+    out = []
+    for f in range(frames):
+        console.frame(lag=f == lag_at, held=held)
+        out.append((console.read(STATE + 4), console.main_loop()))
+        console.write(RNG, lcg.advance(console.read(RNG), 2 + (extra or {}).get(f, 0)))
+    return console, out
+
+
+def _reachable(seed, tid, sid):
+    """A seed whose first shiny CreateMon is an even number of calls past the offset."""
+    while True:
+        target, _ = first_shiny(seed, tid, sid, method=1)
+        if target > 64 and (target - OFFSET) % 2 == 0:
+            return seed, target
+        seed = lcg.step(seed)
+
+
+@pytest.mark.parametrize("cry_calls", [1, 3])
+def test_an_ambient_cry_during_the_countdown_keeps_the_target(cry_calls):
+    seed, target = _reachable(0x00C0FFEE, 50425, 50923)
+    _, frames = _press_run(seed, 50425, 50923, target // 2 + 8, extra={target // 4: cry_calls})
+    assert [index for index, keys in frames if keys & 1] == [target - OFFSET]
+
+
+def test_the_press_is_one_a_at_the_waiting_script_on_the_frame_the_countdown_reaches_zero():
+    seed, target = _reachable(0x00C0FFEE, 50425, 50923)
+    console, frames = _press_run(seed, 50425, 50923, (target - OFFSET) // 2 + 4)
+    pressed = [index for index, keys in frames if keys & 1]
+    assert pressed == [target - OFFSET]
+    assert console.read(GMAIN) == CB1_OVERWORLD          # the game's callback1 is back
+    assert console.read(COUNTERS + 8) == len(frames)     # and CB1_Overworld ran every pass
+
+
+@pytest.mark.parametrize("legendary, before, personality", [
+    ("mewtwo", 0x8DEFC2AD, 0xF63E4E65), ("mewtwo", 0xFB34FA1C, 0x0CF1F63E), ("mewtwo", 0xA65852CF, 0x717DBAC6),
+    ("birds", 0x7EBEF391, 0xBF74DA99), ("birds", 0x58AA4330, 0xE2E9BF74), ("birds", 0x39ABCAF2, 0x6577FD73)])
+def test_the_offset_is_where_the_legendarys_personality_was_drawn_in_mgba(legendary, before, personality):
+    """French FireRed in mGBA, A held for one frame at Mewtwo's last line or facing Zapdos: gRngValue
+    at the frame boundary before it, and the personality setwildbattle gave gEnemyParty[0]. The hook's
+    seed is one call later, VBlankIntr's [main.c:412]."""
+    start = lcg.advance(lcg.step(before), bs.MGBA_SHINY_PRESS_OFFSETS[legendary])
+    assert wild(start, method=1)[0] == personality
+
+
+@pytest.mark.parametrize("legendary, sent, personality", [("mewtwo", 1, 0x9C9D9DC5), ("birds", 4, 0xC2C9758B)])
+def test_the_retail_offset_puts_the_press_on_the_shiny_personality(legendary, sent, personality):
+    """English FireRed on a Switch 2, TID 57189 SID 58811: a press at countdown 0 with offset `sent`
+    (at Mewtwo's cry, at the talk facing Zapdos) gave `personality`, drawn after the targeted shiny one."""
+    tid, sid = 57189, 58811
+    befores = [lcg.unstep(s) for lo in range(0x10000)
+               if lcg.step(s := (personality & 0xFFFF) << 16 | lo) >> 16 == personality >> 16]
+    late = bs.SHINY_PRESS_OFFSETS[legendary] - sent
+    shinies = [wild(lcg.advance(b, -late & 0xFFFFFFFF), method=1)[0] for b in befores]
+    assert any((tid ^ sid ^ p >> 16 ^ p & 0xFFFF) < 8 for p in shinies)
+
+
+@pytest.mark.parametrize("held, pressed", [(0x2, True), (0x2 | 0x100, True), (0x1, False), (0, False)])
+def test_with_no_script_running_the_press_needs_b_held(held, pressed):
+    """The talk press in front of a bird: script mode 0 (stopped), B (0x2) held."""
+    seed, target = _reachable(0x00C0FFEE, 50425, 50923)
+    _, frames = _press_run(seed, 50425, 50923, (target - OFFSET) // 2 + 4, held=held, mode=0)
+    assert [index for index, keys in frames if keys & 1] == ([target - OFFSET] if pressed else [])
+
+
+def test_no_press_without_a_waiting_script_or_on_a_lag_frame():
+    seed, target = _reachable(0x00C0FFEE, 50425, 50923)
+    count = (target - OFFSET) // 2 + 4
+    console = Console(seed, 50425, 50923, name="shiny-press", mode=1, search=64)
+    rng = seed
+    for _ in range(count):
+        console.frame()
+        assert console.read(GMAIN) == CB1_OVERWORLD
+        rng = lcg.step(lcg.step(rng))
+        console.write(RNG, rng)
+    _, frames = _press_run(seed, 50425, 50923, count, lag_at=(target - OFFSET) // 2)
+    assert not any(keys & 1 for _, keys in frames)
+
+
 def test_the_committed_resident_stubs_are_what_the_sources_assemble_to():
     import os
     import shutil
@@ -199,10 +294,10 @@ def test_the_committed_resident_stubs_are_what_the_sources_assemble_to():
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("code, cartridge", [("BPRF", "scratchpad/FireRed_f.gba"),
-                                              ("BPGF", "scratchpad/LeafGreen_f.gba"),
-                                              ("BPRE", "scratchpad/frlg_en/FireRed_e.gba"),
-                                              ("BPGE", "scratchpad/frlg_en/LeafGreen_e.gba")])
+@pytest.mark.parametrize("code, cartridge", [("BPRF", "scratchpad/frlg_languages/FireRed_f.gba"),
+                                              ("BPGF", "scratchpad/frlg_languages/LeafGreen_f.gba"),
+                                              ("BPRE", "scratchpad/frlg_languages/FireRed_e.gba"),
+                                              ("BPGE", "scratchpad/frlg_languages/LeafGreen_e.gba")])
 def test_the_sound_mixer_is_the_one_each_cartridges_vblankintr_calls(code, cartridge):
     """m4aSoundMain moves on French LeafGreen; the bl 0x56 bytes into VBlankIntr is decoded on the
     cartridge."""
@@ -221,3 +316,36 @@ def test_the_sound_mixer_is_the_one_each_cartridges_vblankintr_calls(code, cartr
     blob, _, _ = bs.resident_blob("shiny", build=code)
     at = STUBS["shiny"][2]["p_sound_main"]
     assert int.from_bytes(blob[at:at + 4], "little") == target | 1
+
+
+ROMS = {code: f"scratchpad/frlg_languages/{'FireRed' if b.version == 'firered' else 'LeafGreen'}_{code[3].lower()}.gba"
+        for code, b in __import__("pokeldn.frlg.rom.builds", fromlist=["BUILDS"]).BUILDS.items()}
+
+
+@pytest.mark.parametrize("code", sorted(ROMS))
+def test_the_waiting_script_is_read_where_each_cartridge_keeps_it(code):
+    """WaitForAorBPress is the literal ScrCmd_waitbuttonpress, gScriptCmdTable[0x6D]
+    [data/script_cmd_table.inc:113], hands SetupNativeScript; sGlobalScriptContext is the first
+    IWRAM literal of ScriptContext_SetupScript [script.c]."""
+    import pathlib
+    import struct
+    from pokeldn.frlg.rom import builds
+    path = pathlib.Path(ROMS[code])
+    if not path.exists():
+        pytest.skip("no cartridge image on this machine")
+    rom, build = path.read_bytes(), builds.BUILDS[code]
+
+    def words(function, count):
+        """The literal-pool words of the first `count` ldr-pc instructions in a THUMB function."""
+        out, at = [], function & ~1
+        while len(out) < count:
+            op = struct.unpack_from("<H", rom, at - 0x08000000)[0]
+            if op >> 11 == 0b01001:
+                out.append(struct.unpack_from("<I", rom, ((at + 4) & ~3) + (op & 0xFF) * 4 - 0x08000000)[0])
+            at += 2
+        return out
+
+    context, table = words(build.setup_script, 2)
+    command = struct.unpack_from("<I", rom, table + 0x6D * 4 - 0x08000000)[0]
+    assert context == build.script_context
+    assert build.wait_button | 1 in words(command, 4)

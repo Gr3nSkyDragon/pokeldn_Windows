@@ -4,7 +4,7 @@ A decrypted, decompressed blob is <message>* <2-byte recipient station id> <0xff
 header field whose presence bit is clear inherits the previous message's value.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 PROTO_NAMES = {1: "Net", 3: "RTT", 4: "Sync", 5: "Unreliable",
                9: "Clock", 10: "Reliable", 13: "Session"}
@@ -54,6 +54,22 @@ def _seq_lt(a, b):
 
 # send entry = [flagsA, inner, last_tx_ms, resends, acked]
 _E_FLAGS, _E_INNER, _E_LASTTX, _E_RESENDS, _E_ACKED = range(5)
+
+
+class SeenSequences:
+    """Duplicate filter for a capture reader. Sequence ids are 16 bits and wrap after 65536 messages,
+    about 11 minutes of a GBA link; an id counts as a repeat only within `window` seconds of its
+    last sighting."""
+
+    def __init__(self, window=30.0):
+        self.window = window
+        self._last = {}
+
+    def fresh(self, seq, ts):
+        """-> True the first time `seq` is seen in the window; records the sighting either way."""
+        last = self._last.get(seq)
+        self._last[seq] = ts
+        return last is None or ts - last > self.window
 
 
 class ReliableLink:

@@ -6,15 +6,18 @@ from collections import defaultdict
 from dataclasses import dataclass
 import os
 import sys
+import time
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from pokeldn.frlg.link import linkplayer, trade
+from pokeldn.frlg.link import linkplayer, trade, trade_runtime
 from pokeldn.frlg.save import mon
 from pokeldn.gba import block, gbaframe, ni, rfu
 from pokeldn.ldn import reliable
 from pokeldn.frlg.link.host_session import HostSession
-from pokeldn.frlg.link.host_trade import H_DONE, PARTY_LINK_SETTLE_FRAMES, HostTradeEngine
+from pokeldn.frlg.link.host_trade import H_DONE, H_LEAVE_MENU, PARTY_LINK_SETTLE_FRAMES, HostTradeEngine
 from pokeldn.gba.rfu_leader import DISCONNECTED, UNI, RFULeader
 
 
@@ -88,14 +91,18 @@ class ImpairedRadio:
 class ScriptedFireRedChild:
     """Right-seat peer that reacts only to leader wire traffic."""
 
-    def __init__(self, party, *, offered=(0, 1), trades=2):
+    def __init__(self, party, *, offered=(0, 1), trades=2, save_rounds=6,
+                 version=linkplayer.VERSION_FIRE_RED, cancels=True):
+        """`save_rounds` post-trade standbys: 6 on Switch FireRed, 5 in GBA Emerald's trade.c.
+        `cancels` False is a player who stays on the trade menu after the last trade."""
         self.party = list(party)
+        self.cancels = cancels
         self.offered = list(offered)
+        self.save_rounds = save_rounds
         self.trades = trades
         self.rel = reliable.HostReliableSession(ack_period_ms=5,
                                                 rto_bootstrap_ms=20)
-        self.lp = linkplayer.LinkPlayer(name="SWITCH",
-                                        version=linkplayer.VERSION_FIRE_RED)
+        self.lp = linkplayer.LinkPlayer(name="SWITCH", version=version)
         self.card = linkplayer.build_trainer_card(self.lp)
         self.connect_id = b"\x80\x84"
         self.ni_send = None
@@ -188,8 +195,8 @@ class ScriptedFireRedChild:
                 self._req200 = 0
                 self._host_party = bytearray(600)
                 self._host_party_i = 0
-                base = 5 + (self.round - 1) * 6
-                for n in range(base, base + 6):
+                base = 5 + (self.round - 1) * self.save_rounds
+                for n in range(base, base + self.save_rounds):
                     self._queue_standby(n)
             elif cmd == trade.BOTH_CANCEL_TRADE:
                 self.cancel_seen = True
@@ -297,7 +304,7 @@ class ScriptedFireRedChild:
                     if self.confirmed < self.trades:
                         self._queue_linkcmd(
                             trade.READY_TO_TRADE, self.offered[self.round])
-                    elif not self.cancel_seen:
+                    elif not self.cancel_seen and self.cancels:
                         self._queue_linkcmd(trade.REQUEST_CANCEL)
             cmd = (self._cmd_slots.pop(0) if self._cmd_slots
                    else rfu.idle_slot())
@@ -313,9 +320,9 @@ class ScriptedFireRedChild:
 
 
 class LeaderStack:
-    def __init__(self, party):
+    def __init__(self, party, trades=2, save_rounds=None):
         self.session = HostSession(
-            party, trades=2, offered_slots=[0, 1], anim_delay=1,
+            party, trades=trades, offered_slots=list(range(trades)), anim_delay=1, save_rounds=save_rounds,
             reliable_kwargs={"ack_period_ms": 5, "rto_bootstrap_ms": 20},
             rfu_kwargs={"host_session_id": b"\xb7\xf1"})
         self.rel = self.session.reliable
@@ -338,11 +345,16 @@ class LeaderStack:
         return self.session.tick(now)
 
 
-def _run_full_stack(max_ms=12000):
-    host_original = [_mon(0x11), _mon(0x12)]
-    child_original = [_mon(0x21), _mon(0x22)]
-    host = LeaderStack(host_original)
-    child = ScriptedFireRedChild(child_original)
+def _run_full_stack(trades=2, *, save_rounds=None, console_rounds=6, version=linkplayer.VERSION_FIRE_RED,
+                    require_completion=True, make=_mon, shown=None):
+    max_ms = 6000 * trades
+    host_original = [make(0x11 + n) for n in range(trades)]
+    child_original = [make(0x21 + n) for n in range(trades)]
+    host = LeaderStack(host_original, trades, save_rounds=save_rounds)
+    if shown is not None:
+        host.trade.on_party = trade_runtime.shown_party(shown)
+    child = ScriptedFireRedChild(child_original, offered=range(trades), trades=trades,
+                                 save_rounds=console_rounds, version=version)
     radio = ImpairedRadio()
 
     for emission in child.start(0):
@@ -364,6 +376,8 @@ def _run_full_stack(max_ms=12000):
                 and host.rel.inflight == child.rel.inflight == 0
                 and not radio.pending):
             return host, child, radio, host_original, child_original, now
+    if not require_completion:
+        return host, child, radio, host_original, child_original, None
     raise AssertionError(
         f"full stack timed out: t={max_ms} host={host.trade.state} "
         f"rfu={host.rfu.state} commits={host.trade.commits} "
@@ -371,8 +385,9 @@ def _run_full_stack(max_ms=12000):
         f"inflight={host.rel.inflight}/{child.rel.inflight}")
 
 
-def test_two_trades_survive_loss_duplicate_reordering_and_close_cleanly():
-    host, child, radio, host_original, child_original, elapsed = _run_full_stack()
+@pytest.mark.parametrize("trades", [2, 6])
+def test_queued_trades_survive_loss_duplicate_reordering_and_close_cleanly(trades):
+    host, child, radio, host_original, child_original, elapsed = _run_full_stack(trades)
 
     assert host.rel.local_opened and host.rel.peer_opened
     assert child.rel.local_opened and child.rel.peer_opened
@@ -389,13 +404,10 @@ def test_two_trades_survive_loss_duplicate_reordering_and_close_cleanly():
     assert host.rfu.uni_in > 0 and host.rfu.uni_out > 0
     assert child.uni_frames_in > 0 and child.uni_frames_out > 0
 
-    assert host.trade.commits == child.confirmed == 2
-    assert [m.raw for m in host.trade.received_mons] == [
-        child_original[0].raw, child_original[1].raw]
-    assert [m.raw for m in host.trade.party] == [
-        child_original[0].raw, child_original[1].raw]
-    assert [m.raw for m in child.party] == [
-        host_original[0].raw, host_original[1].raw]
+    assert host.trade.commits == child.confirmed == trades
+    assert [m.raw for m in host.trade.received_mons] == [m.raw for m in child_original]
+    assert [m.raw for m in host.trade.party] == [m.raw for m in child_original]
+    assert [m.raw for m in child.party] == [m.raw for m in host_original]
 
     assert child.cancel_seen and child.close_seen and child.disconnect_seen
     assert child.ready_keys_seen == 1 and child.exit_keys_seen == 1
@@ -407,7 +419,28 @@ def test_two_trades_survive_loss_duplicate_reordering_and_close_cleanly():
     assert set(radio.duplicated) == radio.duplicate_once
     assert radio.reordered > 0
     assert all(radio.attempts[key] >= 2 for key in radio.drop_once)
-    assert elapsed < 12000
+    assert elapsed < 6000 * trades
+
+
+def _valid_mon(marker):
+    """A party Pokemon whose checksum holds: species `marker`, PID and OT id apart."""
+    pk3 = bytearray(mon.PARTY_MON_SIZE)
+    pk3[0:4] = (0x01020300 + marker).to_bytes(4, "little")
+    pk3[4:8] = (0x0A0B0C00 + marker).to_bytes(4, "little")
+    pk3[32:34] = marker.to_bytes(2, "little")
+    pk3[28:30] = (sum(int.from_bytes(pk3[i:i + 2], "little") for i in range(32, 80, 2)) & 0xFFFF).to_bytes(2, "little")
+    return mon.Mon(mon.to_encrypted(bytes(pk3)))
+
+
+def test_save_shown_writes_the_consoles_party_as_it_arrives(tmp_path):
+    """--save-shown: the trade menu's party, each Pokemon decrypted under its PID's name, from the
+    party blocks the console sends before any selection; each later refresh holds the Pokemon the
+    trades gave it."""
+    *_stack, host_original, child_original, _elapsed = _run_full_stack(
+        2, make=_valid_mon, shown=str(tmp_path))
+    written = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    shown = [*child_original, *host_original]
+    assert written == {f"frlg-{m.pid:08x}.pk3": mon.to_decrypted(m.raw) for m in shown}, sorted(written)
 
 
 def test_leader_cumulatively_acks_connect_before_opening_with_a():
@@ -436,7 +469,110 @@ def test_leader_cumulatively_acks_connect_before_opening_with_a():
     assert gbaframe.parse_in(outputs[1].payload)["type"] == "A"
 
 
-def main():
-    test_leader_cumulatively_acks_connect_before_opening_with_a()
-    test_two_trades_survive_loss_duplicate_reordering_and_close_cleanly()
-    print("host full-stack end-to-end test: OK")
+def test_an_emerald_console_with_five_save_rounds_trades_twice_with_save_rounds_5():
+    """GBA Emerald runs five post-trade standbys where Switch FireRed runs six [pokeemerald
+    trade.c:4686-4797]; --save-rounds 5 completes both trades, the FireRed count waits forever."""
+    host, child, *_, elapsed = _run_full_stack(2, save_rounds=5, console_rounds=5,
+                                               version=linkplayer.VERSION_EMERALD)
+    assert elapsed is not None and host.trade.commits == child.confirmed == 2
+    host, child, *_, elapsed = _run_full_stack(2, console_rounds=5, version=linkplayer.VERSION_EMERALD,
+                                               require_completion=False)
+    assert elapsed is None and child.confirmed == 1
+
+
+class _Network:
+    """HostApplication's LDN network: the console stays associated throughout."""
+
+    def __init__(self):
+        self.participants, self.stopped, self.started_at = [("switch",)], 0, time.monotonic()
+
+    def start(self, preflight=True):
+        return self
+
+    def stop(self):
+        self.stopped += 1
+
+    def recv(self):
+        return []
+
+    def send(self, data, destination):
+        pass
+
+    def wait_readable(self, timeout):
+        assert time.monotonic() - self.started_at < 10, "the host never closed"
+
+
+class _Bridge:
+    """HostApplication's Pia layer: each tick runs 20 ms of the leader stack against the scripted
+    console over the impaired radio."""
+
+    def __init__(self, host, child, radio):
+        self.host, self.child, self.radio, self.ms = host, child, radio, 0
+
+    def on_participant_joined(self):
+        for emission in self.child.start(0):
+            self.radio.send("child", emission, 0)
+
+    def receive(self, datagram, src_ip):
+        return []
+
+    def drain(self):
+        return []
+
+    def tick(self, now):
+        for _ in range(20):
+            for packet in self.radio.deliver(self.ms):
+                (self.host if packet.direction == "child" else self.child).receive(packet.wire, self.ms)
+            for emission in self.host.advance(self.ms):
+                self.radio.send("host", emission, self.ms)
+            for emission in self.child.advance(self.ms):
+                self.radio.send("child", emission, self.ms)
+            self.ms += 1
+        return []
+
+    def next_deadline(self, now, default):
+        return 0
+
+
+def test_hold_after_trade_closes_the_link_when_the_console_stays_on_the_trade_menu(tmp_path):
+    """--hold-after-trade: two queued trades complete and are saved; the console's player never
+    chooses CANCEL, so the host closes the link (the Ctrl-C path) soon after the last trade."""
+    from pokeldn import config
+    from pokeldn.config import DEFAULT_TRAINER
+    from pokeldn.frlg.link.host_app import HostApplication
+    trades = 2
+    host = LeaderStack([_mon(0x11 + n) for n in range(trades)], trades)
+    child = ScriptedFireRedChild([_mon(0x21 + n) for n in range(trades)], offered=range(trades),
+                                 trades=trades, cancels=False)
+    network, bridge = _Network(), _Bridge(host, child, ImpairedRadio())
+    log = []
+
+    class App(HostApplication):
+        def _build_components(self):
+            self.network, self.session, self.peer = network, host.session, bridge
+            self._last_trade_state = self.session.trade.state
+            return DEFAULT_TRAINER.to_link_player()
+
+        def _log_identity(self, link_player):
+            pass
+
+    plan = config.TradePlan(party_paths=("a.pk3", "b.pk3"), trade_slot=0, offered_slots=(0, 1),
+                            trades=trades, output_path=str(tmp_path / "received.pk3"), trust_pia=True)
+    run = config.TradeRunConfig(DEFAULT_TRAINER, plan, config.LdnConfig(), config.HostOptions())
+    app = App(run, log=lambda *parts: log.append(" ".join(map(str, parts))),
+              injector_factory=lambda **unused: _Injector(), hold_after_trade=0.3)
+    assert app.run() is True
+    assert host.trade.commits == child.confirmed == trades and not child.cancel_seen
+    assert host.trade.state == H_LEAVE_MENU and network.stopped == 1
+    assert any("after the last trade with no CANCEL" in line for line in log)
+    assert time.monotonic() - network.started_at < 5
+
+
+class _Injector:
+    error = None
+
+    def start(self):
+        return self
+
+    def stop(self):
+        pass

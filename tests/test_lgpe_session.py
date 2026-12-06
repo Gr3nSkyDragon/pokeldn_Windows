@@ -236,11 +236,11 @@ def test_full_connection_response_matches_a_real_station():
     """With a network id the response is the capture's 0x348-byte body."""
     from pokeldn.ldn import station9
     r = station9.build_connection_response(0x7F00020000020000, 0x5E8E66C4, ack_id=0x4110DDD9,
-                                           network_id=0x64CB9EF7, player_name=b"RyuPlayer")
+                                           network_id=0x64CB9EF7, player_name=b"EMUPLAYER")
     assert len(r) == 0x348
     assert r[:0x11].hex() == "02000904007f000200000200005e8e66c4"
     assert r[0x31:0x40] == bytes.fromhex("64cb9ef7010101") + b"username"
-    assert r[0x88:0x92] == b"\x01RyuPlayer" and r[0xB1] == 1
+    assert r[0x88:0x92] == b"\x01EMUPLAYER" and r[0xB1] == 1
     assert r[0x344:] == (0x4110DDD9).to_bytes(4, "big")
     assert set(r[0x11:0x31]) == {0} and set(r[0xB2:0x344]) == {0}
     short = station9.build_connection_response(1, 2)
@@ -439,6 +439,27 @@ def test_a_new_sequence_gets_a_fresh_take_over():
     # Quiet while the peer retransmits the same one, about ten times a second.
     announce(1.2, "000141c7")
     assert takeover_clocks(1.2) == []
+
+
+def test_a_lost_announcement_to_the_peer_is_resent_until_its_0x82():
+    """docs/lgpe_session.md, The take-over exchange: one lost frame leaves both on the confirmation
+    screen. `withhold_announces` drops ours as the air would."""
+    from pokeldn.ldn import clone
+    p = clone.Participant(0.0, dest=0x0001, own=0x0002, station=1)
+    p.participated = p.peer_participated_ack = p.announced = True
+    p.withhold_announces = 1
+    p.receive(clone.build_command(clone.CLOCK_AND_COUNT_2, 2, 0x00, 4, 7, 2, bytes(8)), 1.0)
+
+    def announces(t):
+        return [m for m in p.poll(t) if m[1] == clone.COMMAND_ANNOUNCE]
+
+    assert announces(1.04) == []
+    resent = announces(1.15)
+    assert [clone.parse_command(m)["clone_id"] for m in resent] == [4]
+    assert announces(1.2) == []
+    assert len(announces(1.26)) == 1
+    p.receive(clone.build_command(clone.COMMAND_REQUEST, 1, 0xFD, 4, 8, 2), 1.3)
+    assert announces(1.5) == [] and announces(3.0) == []
 
 
 def test_a_retransmitted_publish_is_answered_once_with_a_copy_then_acknowledged():

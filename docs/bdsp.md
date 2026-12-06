@@ -6,31 +6,24 @@ has_children: true
 
 # Brilliant Diamond and Shining Pearl
 
-Brilliant Diamond and Shining Pearl are built in Unity by ILCA, with IL2CPP game code directly on
-Pia.
-
-Measured against a French Shining Pearl, version 1.3.0, in the Union Room (Pokemon Center 2F, the
-left attendant, the plain "yes") and in the Grand Underground.
+Brilliant Diamond and Shining Pearl are Unity titles by ILCA whose IL2CPP game code speaks directly
+on Pia. The pages describe version 1.3.0, in the Union Room (Pokemon Center 2F, the left attendant,
+the plain "yes") and the Grand Underground.
 
 ## Status
 
-Proven on retail hardware, end to end:
+Working on retail hardware:
 
-- A seat in the console's session with only `prod.keys` and the LDN passphrase; every packet
-  decrypted; the send path byte-exact against the console's own ciphertext.
-- The Local, Mesh Station and Mesh Protocol handshakes, the RTT timer answered, the reliable
-  transport acknowledged both ways.
-- A character of pokeldn's own choosing walking in a retail Union Room, showing a trade emote, and
-  running the game's own greeting dialogue with the player.
-- A complete trade: the console opened its trade screen for that character, offered a Pokemon,
-  accepted one pokeldn assembled, wrote its save, and offered the select window again.
-- Hosting: a console entering the Union Room joins a room pokeldn hosts, draws its character, and
-  completes a trade with it ([Hosting](bdsp_session.md#hosting)).
-- A ball capsule composed by pokeldn exchanged in the Union Room: the console stores it in its
-  collection with the seals the player has in stock ([the protocol page](bdsp_protocol.md)).
-- Record mixing and a battle lobby driven to the point where the console sends its record and its
-  six chosen Pokemon.
-- A character walking on the Grand Underground floor, and the console's secret base read out.
+| feature | detail |
+|---|---|
+| a seat in the console's session | needs only `prod.keys` and the LDN passphrase; every packet decrypts; the send path matches the console's ciphertext byte for byte |
+| transport | the Local, Mesh Station and Mesh Protocol handshakes, the RTT timer, the reliable transport in both directions |
+| a character in the Union Room | walks, shows a trade emote, runs the game's greeting dialogue |
+| trade | an assembled Pokemon accepted and saved; trades chain in one association ([Trading](bdsp_trade.md#the-completed-trade)) |
+| hosting | a console entering the Union Room joins a hosted room and trades ([Hosting](bdsp_session.md#hosting)) |
+| ball capsule | a composed capsule lands in the collection with the seals the player holds ([the protocol page](bdsp_protocol.md)) |
+| record mixing, battle lobby | up to the console's record and its six chosen Pokemon |
+| Grand Underground | a character walks on the floor; the console's secret base is read out |
 
 ## Pages
 
@@ -42,21 +35,9 @@ Proven on retail hardware, end to end:
 
 ## Unresolved
 
-- A substituted greeting name on a console's screen
-  ([The name in the greeting](bdsp_protocol.md#the-name-in-the-greeting)). How `StartupSessionJob`
-  fills the own station's record at +0x480 from the startup setting is untraced.
-- Whether a 0x08 to a console that has never recruited a battle faults it on hardware. The code
-  writes through a null model, and no 0x08 has reached `SetNetData` on a console
-  ([Being talked to](bdsp_protocol.md#being-talked-to)). Whether leaving the Union Room destroys the
-  `UnionRoomManager` is unread (`UnionRoomManager$$OnDestroy` `0x1e4c540` exists; its caller is not
-  known).
+- Why a 0x08 with no battle recruited leaves a retail console's screen unchanged, when the code reads
+  as a store to address 0x18 with no null check
+  ([The battle ladder](bdsp_protocol.md#the-battle-ladder)).
 - Whether a retail console that is not the Grand Underground session host adopts a 0x61 from
-  pokeldn. Every Underground session measured had the console as host, and pokeldn does not host one. The
-  common dispatch and the `UgNetworkManager` handler have no sender filter
+  pokeldn. The common dispatch and the `UgNetworkManager` handler have no sender filter
   ([the protocol page](bdsp_protocol.md#the-grand-underground)).
-- Where the Unity player takes `Screen.width` from. The 2D grid positions rest on it being the
-  1280 x 720 default that `0x6062e8` keeps when `/Data/rawsettings` +0x1c is 0
-  ([the protocol page](bdsp_protocol.md#the-grand-underground)); another source, such as the
-  player settings in `globalgamemanagers`, has not been excluded.
-- Whether any scene places a `UnionRoomManager` or a `UgNetworkManager` as a component. The code's
-  only `AddComponent` of each is read; a scene-placed instance would live outside those paths.

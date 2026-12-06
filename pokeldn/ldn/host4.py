@@ -11,7 +11,7 @@ import zlib
 
 from pokeldn.ldn import local_protocol as lp
 from pokeldn.ldn import mesh_protocol as mesh
-from pokeldn.ldn import pia4, reliable4, reliable5, rtt_protocol as rtt
+from pokeldn.ldn import pia4, pia_lan, reliable4, reliable5, rtt_protocol as rtt
 from pokeldn.ldn import station4
 from pokeldn.ldn import station_protocol as stp
 from pokeldn.ldn.pia5 import gcm_iv, ldn_nonce_crc
@@ -23,6 +23,7 @@ CLONE_CLOCK = 0x77                # 18 bytes in; 01, bytes 1..9 echoed, the clon
 UPDATE_SESSION_PERIOD = 0.1       # the console's own rebroadcast rate until acked
 UPDATE_MESH_PERIOD = 2.0
 RTT_PERIOD = 0.4
+DESTROY_PERIOD = 0.33             # START_HOST_MIGRATION, `0x12d` ms (docs/swsh_session.md, Leaving)
 WINDOW_ACK_PERIOD = 1.0           # the host acks both 0x80 ports once a second, data or not
 RETRANSMIT_AFTER = 0.3
 STATION_FLAGS = 0x01              # message flags on 0x14, 0x18, 0x58 and 0x7C
@@ -42,7 +43,7 @@ def packet_iv(network_id_le, sender_mac, nonce8, source_id=0):
 
 
 def build_host_response(joiner_constant, joiner_variable, ack_id, account=None, session=None,
-                        name="PkCamp", token=None):
+                        name="POKELDN", token=None):
     """The 840-byte accepted 0x14 connection response a retail Sword sends a joiner; 0x37 is the
     gate the receiver checks under 5, and the ack id closes the message."""
     out = bytearray(RESPONSE_SIZE)
@@ -95,9 +96,11 @@ class Station:
 class Pia4Host:
     """Everything below the game: seat a joiner, keep the mesh, carry both reliable windows."""
 
+    LOCAL_PROTOCOL = True         # the LDN session's update session and network teardown
+
     def __init__(self, network_id_le, session_key, our_ip, our_mac, send, log=print,
-                 on_data=None, on_other=None, name="PkCamp", account=None, token=None,
-                 session=None, capture=None, on_broadcast=None):
+                 on_data=None, on_other=None, name="POKELDN", account=None, token=None,
+                 session=None, capture=None, on_broadcast=None, max_stations=2):
         self.network_id_le = bytes(network_id_le)
         self.session_key = bytes(session_key)
         self.our_ip, self.our_mac = our_ip, bytes(our_mac)
@@ -115,6 +118,7 @@ class Pia4Host:
         self.on_broadcast = on_broadcast
         self.name, self.account, self.token, self.session = name, account, token, session
         self.capture = capture
+        self.max_stations = max_stations  # the join response's active maximum: 2 in a trade
         self.stations = {}            # ip -> Station
         self.sequence = 1             # the update session's
         self.last_update = 0.0
@@ -122,6 +126,11 @@ class Pia4Host:
         self.ack_counter = struct.unpack(">I", os.urandom(4))[0] & 0x7FFFFFFF
         self.rtt_seen = 0
         self.t0 = time.time()
+        self.migrating = None         # when we started handing the session over, or None
+        self.last_destroy = 0.0
+
+    def packet_iv(self, mac, nonce8, source_id=0):
+        return packet_iv(self.network_id_le, mac, nonce8, source_id=source_id)
 
     def record(self, **row):
         if self.capture is not None:
@@ -135,10 +144,13 @@ class Pia4Host:
                                  message_flags=flags | (pia4.MESSAGE_FLAG_ZLIB if compress else 0),
                                  destination=destination)
         nonce8 = os.urandom(8)
-        iv = packet_iv(self.network_id_le, self.our_mac, nonce8)
+        iv = self.packet_iv(self.our_mac, nonce8)
         self._send(pia4.build_packet(self.session_key, iv, msg, nonce8=nonce8), dst_ip)
         self.record(rec="tx", dst=dst_ip, protocol=protocol, port=port, flags=flags,
                     destination=destination, payload=payload.hex())
+
+    def station_constant(self, ip, st):
+        return st.constant
 
     def next_ack_id(self):
         self.ack_counter = (self.ack_counter + 1) & 0xFFFFFFFF
@@ -149,6 +161,7 @@ class Pia4Host:
         if ip in self.stations:
             return self.stations[ip]
         st = Station(ip, mac, index)
+        st.constant = self.station_constant(ip, st)
         self.stations[ip] = st
         self.sequence += 1
         self.log(f"[pia4] seat {index}: {ip} {st.mac.hex()} constant {st.constant:#018x}")
@@ -172,14 +185,36 @@ class Pia4Host:
                 out.append((st.location, st.index))
         return out
 
+    def leave_with_migration(self, now=None):
+        """Hand the session to station 1 and destroy the network as a hosting Sword leaves:
+        MIGRATION_START on mesh port 1, the update session with its host-migration byte set, then
+        START_HOST_MIGRATION every 0.33 s (docs/swsh_session.md, Leaving)."""
+        if self.migrating is not None:
+            return
+        self.migrating = time.time() if now is None else now
+        self.sequence += 1
+        for st in self.stations.values():
+            self.send_data(st.ip, mesh.PROTOCOL, mesh.PORT_RELIABLE,
+                           bytes([mesh.MIGRATION_START, 0, 1]))
+        self.log("[pia4] -> MIGRATION_START, host 0 hands over to 1")
+
     def tick(self, now=None):
         now = time.time() if now is None else now
-        broadcast = self.broadcast_ip()
-        if (any(st.update_acked < self.sequence for st in self.stations.values())
-                or not self.stations) and now - self.last_update >= UPDATE_SESSION_PERIOD:
+        if (self.LOCAL_PROTOCOL and self.migrating is not None
+                and now - self.last_destroy >= DESTROY_PERIOD):
+            for broadcast in self.broadcast_ips():
+                self.send_message(broadcast, bytes([1, lp.START_HOST_MIGRATION]) + bytes(14),
+                                  lp.PROTOCOL, flags=0x09)
+            self.last_destroy = now
+        if self.LOCAL_PROTOCOL and (any(st.update_acked < self.sequence
+                                        for st in self.stations.values())
+                                    or not self.stations) and (
+                now - self.last_update >= UPDATE_SESSION_PERIOD):
             upd = lp.build_update_session(self.sequence, self.local_network_id, self.variable,
-                                          self.service_variable, self.constant, self.nodes())
-            self.send_message(broadcast, upd, lp.PROTOCOL, flags=0x09)
+                                          self.service_variable, self.constant, self.nodes(),
+                                          host_migration_state=int(self.migrating is not None))
+            for broadcast in self.broadcast_ips():
+                self.send_message(broadcast, upd, lp.PROTOCOL, flags=0x09)
             self.last_update = now
         for st in list(self.stations.values()):
             if st.state != "joined":
@@ -206,12 +241,12 @@ class Pia4Host:
                                           flags=STATION_FLAGS, destination=st.bitmap)
                         entry[1] = now
 
-    def broadcast_ip(self):
+    def broadcast_ips(self):
+        # Loopback has no broadcast: each emulated station gets its own copy.
         parts = self.our_ip.split(".")
         if parts[0] == "127":
-            peers = [st.ip for st in self.stations.values()]
-            return peers[0] if peers else self.our_ip
-        return ".".join(parts[:3] + ["255"])
+            return [st.ip for st in self.stations.values()] or [self.our_ip]
+        return [".".join(parts[:3] + ["255"])]
 
     def send_window_ack(self, st, protocol, port, w):
         ack_id = (w.through + 1) if w.through is not None else reliable4.FIRST_SEQUENCE
@@ -230,16 +265,22 @@ class Pia4Host:
                           flags=STATION_FLAGS | (pia4.MESSAGE_FLAG_ZLIB if compressed else 0),
                           destination=st.bitmap)
 
-    def send_data(self, ip, protocol, port, payload):
-        """Queue one application message on 0x7C or 0x80 and put it on the wire now."""
+    def send_data(self, ip, protocol, port, payload, compress=False):
+        """Queue one application message on 0x7C or 0x80 and put it on the wire now. `compress`
+        deflates it with a 4 KB window under flag 0x10, as a Sword sends its larger 0x80 messages."""
         st = self.stations[ip]
         w = st.window(protocol, port)
         seq = w.next_seq
         w.next_seq += 1
         lowest = min(w.unacked) if w.unacked else seq
         dests = (st.constant,) if protocol == reliable4.BROADCAST_PROTOCOL else ()
-        msg = reliable4.build_data_message(payload, sequence_id=seq, lowest_pending=lowest,
-                                           destinations=dests)
+        body = payload
+        flags = reliable4.FIRST_DATA_FLAGS if seq == reliable4.FIRST_SEQUENCE else reliable4.DATA_FLAGS
+        if compress:
+            z = zlib.compressobj(9, zlib.DEFLATED, 12)
+            body = z.compress(payload) + z.flush()
+            flags |= reliable5.FLAG_ZLIB
+        msg = reliable4.build_message(body, flags, seq, lowest_pending=lowest, destinations=dests)
         w.unacked[seq] = [msg, time.time()]
         self.send_message(ip, msg, protocol, port=port, destination=st.bitmap)
         self.record(rec="tx_data", dst=ip, protocol=protocol, port=port, seq=seq,
@@ -269,8 +310,15 @@ class Pia4Host:
         w.through = reliable5.contiguous_through(w.seen, w.through)
         self.send_window_ack(st, protocol, port, w)
         if fresh:
+            if got["flags"] & reliable5.FLAG_ZLIB:
+                try:
+                    got["payload"] = zlib.decompress(got["payload"])
+                except zlib.error:
+                    pass
             self.record(rec="rx_data", src=st.ip, protocol=protocol, port=port,
                         seq=got["sequence_id"], payload=got["payload"].hex())
+            if protocol == mesh.PROTOCOL and mesh.parse_leave_request(got["payload"]) is not None:
+                self._leave(st)
             self.on_data(st, protocol, port, got["payload"])
 
     def on_packet(self, data, src_ip, now=None):
@@ -279,7 +327,7 @@ class Pia4Host:
         if st is None or not pia4.is_pia4(data):
             return
         h = pia4.PiaHeader4.parse(data)
-        iv = packet_iv(self.network_id_le, st.mac, h.nonce8, source_id=h.station)
+        iv = self.packet_iv(st.mac, h.nonce8, source_id=h.station)
         plain = pia4.decrypt_payload(self.session_key, iv, pia4.ciphertext(data), h.tag)
         if plain is None:
             self.record(rec="rx_unauthenticated", src=src_ip, head=data[:16].hex())
@@ -359,6 +407,22 @@ class Pia4Host:
             self.log(f"[pia4] {st.ip}: connection response result {body[1]}; sent ours")
         elif kind == station4.ACK:
             self.record(rec="rx_station_ack", src=st.ip, ack_id=station4.ack_id_of(body))
+        elif kind == station4.DISCONNECTION_REQUEST:
+            # Repeated every 0.5 s until answered, then the console leaves the LDN network.
+            self.send_message(st.ip, station4.build_disconnection_response(), stp.PROTOCOL)
+            if st.state != "left":
+                st.state = "left"
+                self.log(f"[pia4] {st.ip}: disconnection request; answered")
+
+    def _leave(self, st):
+        """LEAVE_REQUEST: answer as the version-4 host does (0x017c19a0) and drop the station from
+        the mesh. Unanswered, a Sword waits 5 s, then 3.6 s of disconnection requests
+        (docs/swsh_session.md, Leaving)."""
+        for _ in range(2):
+            self.send_message(st.ip, mesh.build_leave_response(0), mesh.PROTOCOL,
+                              destination=st.bitmap)
+        st.state = "left"
+        self.log(f"[pia4] {st.ip}: leave request; answered")
 
     def _join(self, st, body):
         self.send_message(st.ip, station4.build_ack(mesh.read_ack_id(body)), stp.PROTOCOL)
@@ -368,9 +432,35 @@ class Pia4Host:
         first = st.state != "joined"
         st.state = "joined"
         resp = mesh.build_join_response_v4(0, st.index, self.mesh_entries(), self.next_ack_id(),
-                                           update_counter=self.mesh_counter)
+                                           update_counter=self.mesh_counter,
+                                           max_active=self.max_stations)
         self.send_message(st.ip, resp, mesh.PROTOCOL)
         if first:
             self.mesh_counter += 1
             st.last_update_mesh = 0.0
             self.log(f"[pia4] {st.ip}: joined the mesh as station {st.index}")
+
+
+class Pia4LanHost(Pia4Host):
+    """`Pia4Host` in LAN mode (docs/swsh_session.md, LAN mode): no Local Protocol, ids from the
+    address and port, the IV from the sender's address. `constant_of(ip)` names a seated console's
+    constant id, which its host request carried."""
+
+    LOCAL_PROTOCOL = False
+
+    def __init__(self, session_key, our_ip, send, our_port, constant_of, **kw):
+        super().__init__(bytes(4), session_key or bytes(16), our_ip, pia_lan.station_mac(our_ip),
+                         send, **kw)
+        self.our_port = our_port
+        self.constant_of = constant_of
+        self.constant = pia_lan.constant_id(our_ip, our_port)
+        self.service_variable = pia_lan.service_variable_id(our_ip, our_port)
+        self.location = stp.station_location(our_ip, our_port, self.constant, self.variable,
+                                             self.service_variable, nat_flags=0, nat_location=0,
+                                             probeinit=0, private_available=1, public=False)
+
+    def packet_iv(self, mac, nonce8, source_id=0):
+        return pia_lan.packet_iv(pia_lan.station_ip(mac), source_id, nonce8)
+
+    def station_constant(self, ip, st):
+        return self.constant_of(ip) or st.constant

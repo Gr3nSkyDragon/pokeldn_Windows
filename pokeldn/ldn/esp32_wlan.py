@@ -3,20 +3,28 @@
 other frames go to an L2 port: a Linux TAP, a userspace IP stack, or a `MemoryPort` for tests.
 """
 
+import _thread
 import contextlib
 import math
 import os
 import random
 import struct
 import sys
+import threading
+import time
 
 import trio
 
 from ldn import wlan
 
+import pokeldn.ldn
 from pokeldn.ldn import esp32, userspace_ip
 
 ETH_P_LDN = 0x88B7
+# A console still advertising refused one join (0xc9, 0x2) and took the next [docs/hardware_esp32.md].
+JOIN_ATTEMPTS = 3
+# ESP32-C3 Super Mini boards associate only at 8.5 dBm [docs/hardware_esp32.md, Transmit power].
+LOW_TX_POWER = 34   # 0.25 dBm
 BROADCAST = wlan.MACAddress("ff:ff:ff:ff:ff:ff")
 
 
@@ -241,17 +249,29 @@ class EspStation:
     @contextlib.asynccontextmanager
     async def connect(self):
         radio, router = self._factory.radio, self._factory.router
-        await trio.to_thread.run_sync(
-            radio.sta_join, self._channel, self._bssid, self._ssid, self._key, self._address)
-        with trio.fail_after(self._factory.join_timeout):
-            while True:
-                msg_type, payload = await router.control.receive()
-                if msg_type != esp32.MSG_LINK:
-                    continue
+        factory = self._factory
+        # After the full-power attempts, one more at LOW_TX_POWER when the user chose no power.
+        powers = [factory.tx_power] * JOIN_ATTEMPTS + ([LOW_TX_POWER] if factory.tx_power == 0 else [])
+        with trio.fail_after(factory.join_timeout):
+            for attempt, power in enumerate(powers, 1):
+                if power != factory.tx_power:
+                    print(f"[esp32] The board could not join at full power; trying {power / 4:g} dBm.",
+                          flush=True)
+                await trio.to_thread.run_sync(
+                    radio.sta_join, self._channel, self._bssid, self._ssid, self._key, self._address,
+                    0, power)
+                while True:
+                    msg_type, payload = await router.control.receive()
+                    if msg_type == esp32.MSG_LINK:
+                        break
                 link = esp32.Link.parse(payload)
-                if not link.up:
+                if link.up:
+                    factory.tx_power = power   # the host's later networks in this run use it too
+                    break
+                if attempt == len(powers):
+                    # A refused join leaves the station connecting; the next scan's CHANNEL would fail.
+                    await trio.to_thread.run_sync(radio.stop)
                     raise ConnectionError(f"the board could not join (reason {link.reason:#x})")
-                break
         try:
             async with trio.open_nursery() as nursery:
                 nursery.start_soon(self._pump_control)
@@ -339,7 +359,7 @@ class EspAccessPoint:
         self._factory.ap_key = self._key
         await trio.to_thread.run_sync(
             radio.ap_start, self._channel, self._address, self._ssid, self._key,
-            self._max_stations, self._factory.ap_flags, self._factory.ap_flags2)
+            self._max_stations, self._factory.ap_flags, self._factory.ap_flags2, self._factory.tx_power)
         with trio.fail_after(5):
             while True:
                 msg_type, payload = await router.control.receive()
@@ -379,13 +399,14 @@ class EspFactory:
     yielding the L2 port."""
 
     def __init__(self, radio: esp32.Radio, port_factory=None, join_timeout: float = 20.0,
-                 ap_flags: int = 0, ap_flags2: int = 0):
+                 ap_flags: int = 0, ap_flags2: int = 0, tx_power: int = 0):
         self.radio = radio
         self.router = _Router(radio)
         self.port_factory = port_factory or default_port_factory()
         self.join_timeout = join_timeout
         self.ap_flags = ap_flags
         self.ap_flags2 = ap_flags2
+        self.tx_power = tx_power   # 0.25 dBm, 0 leaves the driver's maximum
         self.tap = None
         self.ap_key = None
         self._ap_address = None
@@ -394,6 +415,7 @@ class EspFactory:
     async def create_monitor(self, phyname: str, ifname: str, channel: int | None = None):
         address = self._ap_address or wlan.MACAddress(bytes(self.radio.hello().sta_mac))
         monitor = EspMonitor(self, address)
+        pokeldn.ldn.show_link("waiting")
         if channel is not None:
             await monitor.set_channel(channel)
         yield monitor
@@ -414,6 +436,7 @@ class EspFactory:
                         key: bytes | None, max_stations: int):
         self._ap_address = _random_mac()
         access_point = EspAccessPoint(self, self._ap_address, ssid, channel, key, max_stations)
+        pokeldn.ldn.show_link("waiting")
         async with access_point.create():
             yield access_point
 
@@ -447,13 +470,65 @@ async def kernel_tap(name: str, address: wlan.MACAddress):
 
 
 def default_port_factory():
-    """`POKELDN_L2=tap|userspace` overrides the platform's choice."""
-    choice = os.environ.get("POKELDN_L2") or ("tap" if sys.platform.startswith("linux") else "userspace")
+    """`POKELDN_L2=tap` opts into a Linux kernel TAP, which needs CAP_NET_ADMIN; the app runs unprivileged."""
+    choice = os.environ.get("POKELDN_L2") or "userspace"
     return kernel_tap if choice == "tap" else userspace_ip.userspace_port
 
 
 _radio: esp32.Radio | None = None
 station_mac: wlan.MACAddress | None = None
+# The app draws the board's screen itself (pokeldn.app.screen_render): each DISPLAY command and the
+# radio's state go to stdout as `[screen]` lines (docs/gui.md, The board's screen).
+MIRROR_PREFIX = "[screen] "
+
+
+def mirroring() -> bool:
+    return os.environ.get("POKELDN_SCREEN_MIRROR") == "1"
+
+
+def _mirror(radio: esp32.Radio) -> None:
+    """Prints `[screen] radio MODE STATIONS RX TX PRESSES` from STATUS once a second, the counters
+    radio.c's display_state reads; mode is radio.c's enum mode, which scene.h's matches."""
+    seen = {"stations": 0, "presses": 0}
+
+    def on_message(msg_type, payload):
+        if msg_type == esp32.MSG_STA_JOINED:
+            seen["stations"] += 1
+        elif msg_type == esp32.MSG_STA_LEFT:
+            seen["stations"] = max(0, seen["stations"] - 1)
+        elif msg_type == esp32.MSG_BUTTON:
+            seen["presses"] += 1
+        elif msg_type == esp32.MSG_STATUS:
+            fields = dict(f.split("=", 1) for f in payload.decode(errors="replace").split() if "=" in f)
+            try:
+                mode, rx = int(fields["mode"]), int(fields["rx_eth"])
+                tx = int(fields["tx_acked"]) + int(fields["tx_unacked"])
+            except (KeyError, ValueError):
+                return
+            if mode != 3:
+                seen["stations"] = 0
+            print(f"{MIRROR_PREFIX}radio {mode} {seen['stations']} {rx} {tx} {seen['presses']}", flush=True)
+
+    def poll():
+        while not radio._closed:
+            time.sleep(1)
+            try:
+                radio.send(esp32.CMD_STATUS)
+            except Exception:
+                return
+
+    print(f"{MIRROR_PREFIX}reset", flush=True)     # a HELLO resets the board's scene (radio.c CMD_HELLO)
+    radio.subscribe(on_message)
+    threading.Thread(target=poll, name="esp32-mirror", daemon=True).start()
+
+
+def _link_message(msg_type: int, payload: bytes) -> None:
+    if msg_type == esp32.MSG_STA_JOINED:
+        pokeldn.ldn.show_link("joined")
+    elif msg_type == esp32.MSG_STA_LEFT:
+        pokeldn.ldn.show_link("left")
+    elif msg_type == esp32.MSG_LINK:
+        pokeldn.ldn.show_link("joined" if esp32.Link.parse(payload).up else "left")
 
 
 def set_station_mac(mac) -> None:
@@ -462,21 +537,39 @@ def set_station_mac(mac) -> None:
     station_mac = None if mac is None else wlan.MACAddress(mac)
 
 
+def board_lost(log=None, error=None) -> None:
+    """Ends the run as the app's Stop does: a board that left USB never comes back to this process."""
+    import pokeldn.ldn
+    detail = f" ({error})" if error else ""
+    pokeldn.ldn._radio_lost = f"The board's USB connection failed{detail}."
+    (log or print)(f"[esp32] The board's USB connection failed{detail}. Unplug it and plug it back in. "
+                   "If it happens again, try another USB port or cable; if a screen is wired to "
+                   "the board, try without it.")
+    _thread.interrupt_main()
+
+
 def use(port: str | None = None, *, radio: esp32.Radio | None = None, port_factory=None,
-        ap_flags: int = 0, ap_flags2: int = 0, log=None) -> esp32.Radio:
+        ap_flags: int = 0, ap_flags2: int = 0, tx_power: int = 0, log=None) -> esp32.Radio:
     """Routes every later `ldn.scan` / `ldn.connect` / `ldn.create_network` through the board.
     The serial port is opened once and kept, since opening it can reset the board."""
     global _radio
     if radio is None:
         if _radio is None:
-            _radio = esp32.Radio.open_serial(port, log=log)
+            _radio = esp32.Radio.open_serial(port, log=log, on_lost=lambda error: board_lost(log, error))
         radio = _radio
     else:
         _radio = radio
+    if not getattr(radio, "_linked", False):
+        radio._linked = True          # as _mirrored below
+        radio.subscribe(_link_message)
+    if mirroring() and not getattr(radio, "_mirrored", False):
+        radio._mirrored = True        # an in-process run keeps the board across runs
+        _mirror(radio)
 
     @contextlib.asynccontextmanager
     async def factory():
-        esp = EspFactory(radio, port_factory=port_factory, ap_flags=ap_flags, ap_flags2=ap_flags2)
+        esp = EspFactory(radio, port_factory=port_factory, ap_flags=ap_flags, ap_flags2=ap_flags2,
+                         tx_power=tx_power or board_tx_power(radio))
         try:
             yield esp
         finally:
@@ -522,6 +615,17 @@ def led(pattern: str, peak: int = 255, period_ms: int = 0, duration_ms: int = 0)
     return True
 
 
+def display(payload: bytes) -> bool:
+    """Queues a DISPLAY command (esp32.display_*_payload) and never waits; a board without a screen
+    answers ESP_ERR_NOT_FOUND. False when the process has no board."""
+    if mirroring():
+        print(f"{MIRROR_PREFIX}cmd {payload.hex()}", flush=True)
+    if _radio is None:
+        return False
+    _radio.send(esp32.CMD_DISPLAY, payload)
+    return True
+
+
 def show_done() -> bool:
     """Flashes the board's LED for a completed trade or delivery (docs/hardware_esp32.md)."""
     return led(*DONE_LOOK)
@@ -538,4 +642,24 @@ def use_from_environment(log=None) -> esp32.Radio | None:
     # POKELDN_ESP32_AP_FLAGS / _AP_FLAGS2: AP_START's two flag bytes, for bisecting the softAP.
     ap_flags = int(os.environ.get("POKELDN_ESP32_AP_FLAGS", "0"), 0)
     ap_flags2 = int(os.environ.get("POKELDN_ESP32_AP_FLAGS2", "0"), 0)
-    return use(port, ap_flags=ap_flags, ap_flags2=ap_flags2, log=log)
+    return use(port, ap_flags=ap_flags, ap_flags2=ap_flags2, tx_power=tx_power_from_environment(), log=log)
+
+
+def board_tx_power(radio: esp32.Radio) -> int:
+    """The power a board gets when the user chose none: LOW_TX_POWER for an ESP32-C3, whose Super
+    Mini boards never associate at full power; 0 (the driver's maximum) for the others. Reads the
+    HELLO reply the port open kept: a new HELLO resets the board's screen and host watchdog."""
+    info = getattr(radio, "info", None)
+    return LOW_TX_POWER if info is not None and info.target == "esp32c3" else 0
+
+
+def tx_power_from_environment() -> int:
+    """POKELDN_ESP32_TX_POWER, a cap in dBm (2 to 20), in the board's 0.25 dBm units; 0 when unset.
+    docs/hardware_esp32.md, Transmit power"""
+    text = os.environ.get("POKELDN_ESP32_TX_POWER", "").strip()
+    if not text:
+        return 0
+    dbm = float(text)
+    if not 2 <= dbm <= 20:
+        raise ValueError(f"POKELDN_ESP32_TX_POWER is {text} dBm; the board takes 2 to 20")
+    return round(dbm * 4)
